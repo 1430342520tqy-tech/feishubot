@@ -100,6 +100,15 @@ CST = datetime.timezone(datetime.timedelta(hours=8))
 GROUPS = ["机器人开单通知", "暴富龙", "UA-nurseneil2", "颜驰2群"]
 POLL_SEC = 0.5
 POLL_SEC_GROUP = [4.0]        # 🆕 2026-12-01：API 每群轮询间隔（秒），默认 4s（月调用 ~43 万，额度 100 万）
+POLL_SEC_BY_GROUP = {}        # 🆕 指定群的轮询间隔，如 {"跟单": 30}
+
+def _poll_interval(g):
+    try:
+        if g in POLL_SEC_BY_GROUP:
+            return max(1.0, float(POLL_SEC_BY_GROUP[g]))
+    except Exception:
+        pass
+    return float(POLL_SEC_GROUP[0])
 POLL_WIN = ["08:00", "24:00"] # 🆕 监控时段（北京时间）；窗口外完全不轮询 = 不耗 API
 _LAST_WIN_LOG = [0.0]
 _WIN_OPEN = [None]            # None=未知(启动) / True=已进入窗口 / False=窗口外
@@ -5359,6 +5368,12 @@ def load_runtime():
             if isinstance(cfg.get("poll_window"), (list, tuple)) and len(cfg["poll_window"]) == 2:
                 POLL_WIN[0] = str(cfg["poll_window"][0])
                 POLL_WIN[1] = str(cfg["poll_window"][1])
+            if isinstance(cfg.get("poll_seconds_by_group"), dict):
+                for _g, _v in cfg["poll_seconds_by_group"].items():
+                    try:
+                        POLL_SEC_BY_GROUP[str(_g)] = max(1.0, float(_v))
+                    except Exception:
+                        pass
             # 取消息方式：api（官方 API，默认）| browser（爬网页，兜底可回滚）
             if cfg.get("fetch_mode") in ("api", "browser"):
                 FETCH_MODE = cfg["fetch_mode"]
@@ -7235,7 +7250,7 @@ def main():
                             _now_ms = int(time.time() * 1000)
                             API_CURSOR[g] = max(API_CURSOR.get(g, 0), _now_ms - 10 * 60 * 1000)
                             log("   ▶ 进入监控时段：跳过非监控时段的积压消息（游标前移到 10 分钟前）")
-                        if time.time() - API_LAST.get(g, 0) < float(POLL_SEC_GROUP[0]):
+                        if time.time() - API_LAST.get(g, 0) < _poll_interval(g):
                             continue
                         API_LAST[g] = time.time()
                         _cid = API_CHAT_IDS.get(g)
