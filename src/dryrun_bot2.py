@@ -2923,6 +2923,43 @@ def _fast_parse_ltt(txt):
     return out
 
 
+UA_GROUP = "UA-nurseneil2群-姆少聚合"
+UA_DRYRUN = [True]          # 🆕 先只解析、不下单；确认无误后改 False
+UA_ALIAS = {"PUMPFUN": "PUMP", "BEAMX": "BEAM", "LIT": "LIT"}
+_UA_CARD = re.compile(r"(?m)^([A-Za-z0-9]+)/USDT\s+(LONG|SHORT)\s*\(Leverage\)")
+_UA_TPADD = re.compile(r"(\d+)\s+TPs?\s+Added:\s*([A-Za-z0-9]+)/USDT")
+
+
+def _ua_parse(txt):
+    """UA(nurse-neil) 英文卡片解析：open / tp_add / be；其它返回 None。"""
+    t = txt or ""
+    def _num(s):
+        return float(s.replace(",", ""))
+    m = _UA_TPADD.search(t)
+    if m:
+        coin = m.group(2).upper()
+        tps = sorted({_num(v) for _, v in re.findall(r"TP(\d):\s*\$?\s*([\d,]+(?:\.\d+)?)", t)})
+        return {"kind": "tp_add", "coin": UA_ALIAS.get(coin, coin), "tps": tps[:3]}
+    cm = _UA_CARD.search(t)
+    if cm:
+        coin = cm.group(1).upper()
+        d = cm.group(2)
+        em = re.search(r"Entry:\s*\n?\s*\$?\s*([\d,]+(?:\.\d+)?)", t)
+        sm = re.search(r"Stop Loss:\s*\n?\s*\$?\s*([\d,]+(?:\.\d+)?)", t)
+        if not em or not sm:
+            return None
+        tps = sorted({_num(v) for _, v in re.findall(r"TP(\d):\s*\$?\s*([\d,]+(?:\.\d+)?)", t)})
+        return {"kind": "open", "coin": UA_ALIAS.get(coin, coin), "dir": d,
+                "entry": _num(em.group(1)), "stop": _num(sm.group(1)), "tps": tps[:3]}
+    low = t.lower()
+    if ("stops be" in low or "sl moved to breakeven" in low or "move stops be" in low
+            or "moving stops be" in low or "stops be on" in low):
+        for c in list(open_pos_ref.keys()):
+            if c.upper() in t.upper():
+                return {"kind": "be", "coin": c}
+    return None
+
+
 def fast_parse(txt):
     """只匹配博主常用模板；命中即返回，未命中返回 None（交给 AI 解析）"""
     _ltt = _fast_parse_ltt(txt)          # 🆕 ltt 群繁体卡片格式优先（本地正则，0 AI 调用）
@@ -5374,6 +5411,8 @@ def load_runtime():
                         POLL_SEC_BY_GROUP[str(_g)] = max(1.0, float(_v))
                     except Exception:
                         pass
+            if cfg.get("ua_dryrun") is not None:
+                UA_DRYRUN[0] = bool(cfg["ua_dryrun"])
             # 取消息方式：api（官方 API，默认）| browser（爬网页，兜底可回滚）
             if cfg.get("fetch_mode") in ("api", "browser"):
                 FETCH_MODE = cfg["fetch_mode"]
@@ -7523,6 +7562,38 @@ def main():
                                        "请回复要开哪些（%d 个币共 %d 种非空组合）：\n%s"
                                        % (len(_names), len(_names), 2 ** len(_names) - 1,
                                           "\n".join(_combo_options(_names))))
+                            continue
+                        if g == UA_GROUP:
+                            _ua = _ua_parse(txt)
+                            if _ua is None:
+                                log("   [UA] 非卡片消息 → 忽略（只认卡片+移保本）：%s" % (txt or "")[:60].replace("\n", " "))
+                                continue
+                            log("   [UA·解析] %s" % _ua)
+                            if UA_DRYRUN[0]:
+                                if _ua.get("kind") == "open":
+                                    notify("【UA解析·测试未下单】%s %s ｜ 入场 %s ｜ 止损 %s ｜ 止盈 %s"
+                                           % (_ua["coin"], _ua["dir"], _ua["entry"], _ua["stop"],
+                                              _ua["tps"] or "无（按2R）"))
+                                elif _ua.get("kind") == "tp_add":
+                                    notify("【UA解析·测试】%s 追加止盈 %s" % (_ua["coin"], _ua["tps"]))
+                                elif _ua.get("kind") == "be":
+                                    notify("【UA解析·测试】%s 移保本" % _ua["coin"])
+                                continue
+                            if _ua.get("kind") == "open":
+                                merge_pending(_ua["coin"], g, info={"entry": _ua["entry"],
+                                                                     "stop": _ua["stop"],
+                                                                     "targets": _ua["tps"],
+                                                                     "dir": _ua["dir"],
+                                                                     "entry_src": "UA卡片"},
+                                              t_sig=0, txt=txt)
+                                PENDING[_ua["coin"]]["dir"] = _ua["dir"]
+                                log("   [UA] 卡片入池：%s %s" % (_ua["coin"], _ua["dir"]))
+                            elif _ua.get("kind") == "tp_add":
+                                _apply_quote_update(g, {"coin": _ua["coin"], "dir": "LONG", "qentry": None,
+                                                        "tps": _ua["tps"], "stop": None, "cost": False})
+                            elif _ua.get("kind") == "be":
+                                _apply_quote_update(g, {"coin": _ua["coin"], "dir": "LONG", "qentry": None,
+                                                        "tps": [], "stop": None, "cost": True})
                             continue
                         info = fast_parse(txt)
                         _fast = info
