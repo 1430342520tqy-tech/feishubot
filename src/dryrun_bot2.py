@@ -99,6 +99,27 @@ CST = datetime.timezone(datetime.timedelta(hours=8))
 
 GROUPS = ["机器人开单通知", "暴富龙", "UA-nurseneil2", "颜驰2群"]
 POLL_SEC = 0.5
+POLL_SEC_GROUP = [4.0]        # 🆕 2026-12-01：API 每群轮询间隔（秒），默认 4s（月调用 ~43 万，额度 100 万）
+POLL_WIN = ["08:00", "24:00"] # 🆕 监控时段（北京时间）；窗口外完全不轮询 = 不耗 API
+_LAST_WIN_LOG = [0.0]
+_WIN_OPEN = [None]            # None=未知(启动) / True=已进入窗口 / False=窗口外
+
+
+def _poll_window_open(now=None):
+    """当前是否在允许轮询的时段内；格式 HH:MM-HH:MM（结束 24:00 表示到当天 23:59）。"""
+    try:
+        now = now or time.time()
+        lt = time.localtime(now)
+        cur = lt.tm_hour * 60 + lt.tm_min
+        a = POLL_WIN[0].split(":")
+        b = POLL_WIN[1].split(":")
+        amin = int(a[0]) * 60 + int(a[1])
+        bmin = int(b[0]) * 60 + int(b[1])
+        if bmin <= amin:
+            return (cur >= amin) or (cur < bmin)   # 跨天窗口
+        return amin <= cur < bmin
+    except Exception:
+        return True
 MARGIN = 300.0
 LEV = 3
 NOTIONAL = MARGIN * LEV
@@ -592,6 +613,17 @@ SILENCE_ALERT_H = 6.0     # 小时；可用 runtime_config 的 silence_alert_hou
 
 
 def watch_silence():
+    # 🆕 2026-12-01：非监控时段（如 0:00-8:00）不轮询，也不该报“失联”
+    if not _poll_window_open():
+        return
+    try:
+        _hh, _mm = [int(x) for x in POLL_WIN[0].split(":")]
+        _lt = time.localtime()
+        _win_start = time.mktime((_lt.tm_year, _lt.tm_mon, _lt.tm_mday, _hh, _mm, 0, 0, 0, -1))
+        if LAST_MSG_TS[0] < _win_start:
+            LAST_MSG_TS[0] = _win_start
+    except Exception:
+        pass
     if not LAST_MSG_TS[0]:
         return
     silent = time.time() - LAST_MSG_TS[0]
@@ -5318,6 +5350,15 @@ def load_runtime():
             cfg = json.load(open(RUNTIME, encoding="utf-8"))
             if cfg.get("groups"):
                 GROUPS = [g for g in cfg["groups"] if g]
+            # 🆕 2026-12-01（用户要求）：轮询间隔 + 监控时段（省 API 额度）
+            if cfg.get("poll_seconds") is not None:
+                try:
+                    POLL_SEC_GROUP[0] = max(1.0, float(cfg["poll_seconds"]))
+                except Exception:
+                    pass
+            if isinstance(cfg.get("poll_window"), (list, tuple)) and len(cfg["poll_window"]) == 2:
+                POLL_WIN[0] = str(cfg["poll_window"][0])
+                POLL_WIN[1] = str(cfg["poll_window"][1])
             # 取消息方式：api（官方 API，默认）| browser（爬网页，兜底可回滚）
             if cfg.get("fetch_mode") in ("api", "browser"):
                 FETCH_MODE = cfg["fetch_mode"]
@@ -7183,7 +7224,18 @@ def main():
                         # ===== 官方 API 取消息（不需要浏览器）=====
                         # 每个群最多每 2 秒轮询一次（飞书接口 1000 次/分钟，这样 4 个群 ≈ 120 次/分钟，
                         # 又足够快：信号从发出到推送 1~2 秒）
-                        if time.time() - API_LAST.get(g, 0) < 2.0:
+                        if not _poll_window_open():
+                            _WIN_OPEN[0] = False
+                            if time.time() - _LAST_WIN_LOG[0] > 600:
+                                _LAST_WIN_LOG[0] = time.time()
+                                log("   ⏸ 非监控时段（%s-%s）→ 暂停 API 轮询，不消耗额度" % tuple(POLL_WIN))
+                            continue
+                        if not _WIN_OPEN[0]:
+                            _WIN_OPEN[0] = True
+                            _now_ms = int(time.time() * 1000)
+                            API_CURSOR[g] = max(API_CURSOR.get(g, 0), _now_ms - 10 * 60 * 1000)
+                            log("   ▶ 进入监控时段：跳过非监控时段的积压消息（游标前移到 10 分钟前）")
+                        if time.time() - API_LAST.get(g, 0) < float(POLL_SEC_GROUP[0]):
                             continue
                         API_LAST[g] = time.time()
                         _cid = API_CHAT_IDS.get(g)
