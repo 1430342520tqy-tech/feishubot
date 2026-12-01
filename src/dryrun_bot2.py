@@ -2925,7 +2925,7 @@ def _fast_parse_ltt(txt):
 
 UA_GROUP = "UA-nurseneil2群-姆少聚合"
 UA_DRYRUN = [True]          # 🆕 先只解析、不下单；确认无误后改 False
-UA_ALIAS = {"PUMPFUN": "PUMP", "BEAMX": "BEAM", "LIT": "LIT"}
+UA_ALIAS = {"PUMPFUN": "PUMP"}   # BEAMX 在币安就叫 BEAMX，不需要映射
 _UA_CARD = re.compile(r"(?m)^([A-Za-z0-9]+)/USDT\s+(LONG|SHORT)\s*\(Leverage\)")
 _UA_TPADD = re.compile(r"(\d+)\s+TPs?\s+Added:\s*([A-Za-z0-9]+)/USDT")
 
