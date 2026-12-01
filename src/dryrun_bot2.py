@@ -7589,10 +7589,12 @@ def main():
                                 PENDING[_ua["coin"]]["dir"] = _ua["dir"]
                                 log("   [UA] 卡片入池：%s %s" % (_ua["coin"], _ua["dir"]))
                             elif _ua.get("kind") == "tp_add":
-                                _apply_quote_update(g, {"coin": _ua["coin"], "dir": "LONG", "qentry": None,
+                                _d0 = (open_pos_ref.get(_ua["coin"]) or {}).get("dir") or "LONG"
+                                _apply_quote_update(g, {"coin": _ua["coin"], "dir": _d0, "qentry": None,
                                                         "tps": _ua["tps"], "stop": None, "cost": False})
                             elif _ua.get("kind") == "be":
-                                _apply_quote_update(g, {"coin": _ua["coin"], "dir": "LONG", "qentry": None,
+                                _d0 = (open_pos_ref.get(_ua["coin"]) or {}).get("dir") or "LONG"
+                                _apply_quote_update(g, {"coin": _ua["coin"], "dir": _d0, "qentry": None,
                                                         "tps": [], "stop": None, "cost": True})
                             continue
                         info = fast_parse(txt)
