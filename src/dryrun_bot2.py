@@ -348,6 +348,11 @@ def watch_naked():
             continue
         sl = tr.get("sl")
         if not sl:
+            # 🆕 2026-12-02（审查 P0-2）：没有止损价 ≠ 可以静默跳过。
+            #   以前这里直接 continue → 止损被解析成 0/None 的自有仓位既补不了挂、也不告警 = 静默裸奔。
+            _live_alert("裸仓看门狗·没有止损价", coin,
+                        "纸面仓位没有有效止损价（sl=%r），无法自动补挂" % (sl,),
+                        "请立刻在币安给该仓位手动挂止损；同时把原文发我，我查解析。")
             continue
         sym = coin.upper() + "USDT"
         try:
@@ -376,10 +381,65 @@ def watch_naked():
 RECON_GRACE = 120       # 秒：纸面刚变动（记了止盈/移了止损）后给真实成交留的宽限期
 
 
+# ===== 🆕 2026-12-02（用户要求）：周期对账也要**自动登记手工仓** =====
+# 背景：以前只有「启动」和手动「重新对账」会登记手工仓。用户 15:17 自己开的 PEPE 仓
+#       一直没被登记（机器人只在启动时对账过一次）→ 它不算手工仓、也没有纸面记录。
+# 现在：每 ORPHAN_SCAN_SEC 秒扫一次交易所，把"有仓、纸面没记录"的币自动登记为手工仓。
+# ⚠️ 安全约束（绝不能把机器人自己的仓误登记成手工仓 —— 那会让它停止管止损）：
+#      · 机器人纸面有仓 / 待确认池里有 / 归属待确认的币 → 一律跳过；
+#      · 读不到交易所持仓 → 什么都不做（绝不把"读不到"当成"没有仓"）。
+ORPHAN_SCAN_SEC = 300
+_ORPHAN_SCAN_TS = [0.0]
+
+
+def register_orphans_once(real=None):
+    """把"交易所有仓、机器人纸面没记录"的币登记为**手工仓**（只登记，一个单都不发）。"""
+    if real is None:
+        if not _BEXEC_OK:
+            return []
+        try:
+            real = ledger.real_ledger(bexec, with_sl=False)
+        except Exception as e:
+            log("   [手工仓] 周期扫描读真实持仓失败（当未知处理，不推断）：%s" % str(e)[:100])
+            return []
+    if not real:
+        return []
+    try:
+        _paper = {str(c).upper() for c in open_pos_ref}
+        _pend = {str(c).upper() for c in PENDING}
+        _ambig = {str(c).upper() for c in AMBIG_COINS}
+    except Exception as _e:
+        # ⚠️ 审查 P2：这里以前是置空后继续 —— 一旦集合读失败，交易**所有**持仓
+        #   （包括机器人自己的）都会被登记成手工仓，等于让它放弃管理止损。宁可这一轮不登记。
+        log("   [手工仓] 周期扫描跳过（读内存名单失败，绝不因此误登记）：%s" % str(_e)[:100])
+        return []
+    _new = []
+    for _sym in list(real):
+        _c = str(_sym).upper()
+        if _c.endswith("USDT"):
+            _c = _c[:-4]
+        if not _c or _c in _paper or _c in _pend or _c in _ambig or _c in MANUAL_COINS:
+            continue
+        MANUAL_COINS.add(_c)
+        _new.append(_c)
+    if _new:
+        STATE_DIRTY[0] = True
+        log("   [手工仓] 周期扫描新发现 %d 个孤儿仓 → 已自动登记为手工仓"
+            "（机器人不会对它们发任何真单）：%s" % (len(_new), "、".join(sorted(_new))))
+    return _new
+
+
 def watch_reconcile():
     """周期性比对“纸面折算数量”与“交易所真实数量”。只读。"""
     if not _BEXEC_OK or not bexec.LIVE[0]:
         return
+    # 🆕 2026-12-02：顺带按定时器自动登记手工仓（不加定时器就得每轮打一次交易所接口）
+    try:
+        if time.time() - _ORPHAN_SCAN_TS[0] >= ORPHAN_SCAN_SEC:
+            _ORPHAN_SCAN_TS[0] = time.time()
+            register_orphans_once()
+    except Exception as _oe:
+        log("   [手工仓] 周期扫描异常（不影响主循环）：%s" % str(_oe)[:120])
     live = {c: tr for c, tr in open_pos_ref.items()
             if tr.get("real_layer") == "实盘" and not tr.get("pending_fill")}
     if not live:
@@ -2839,6 +2899,19 @@ _COIN_ALIAS = {
     "NATGAS": "NATGAS", "GAS": "NATGAS",
 }
 
+# 欧式小数逗号：「止損：0,000003322」= 0.000003322（2026-12-02 PEPE 信号原文就是这种写法）。
+# ⚠️ 只认「0,」开头（全角/半角逗号都认）。不能写成"逗号后 ≥4 位数字"就换 ——
+#   实测会把并列的两个整数价「止盈 77652,77800」并成 77652.77800，直接错价（审查 P1-5）。
+_COMMA_DEC = re.compile(r"(?<![\d.])0[，,](?=\d{4,})")
+
+
+def _fix_comma_decimal(txt):
+    """把「0,000003322」「0，000003322」这类欧式小数逗号规范成「0.000003322」。
+    ⚠️ 不修的话正则会把止损读成 **0** → 退化成 5% 临止损（更糟的是 0 会被当"已读到"，
+    既不下临止损、也不挂单，见 merge_pending 里对 stop<=0 的归一化）。"""
+    return _COMMA_DEC.sub("0.", txt or "")
+
+
 def norm_coin(raw):
     """统一成币安 USDT-M 的 base（USD 只是别人的写法，我们只交易 USDT 计价合约）"""
     if not raw:
@@ -2850,12 +2923,50 @@ def norm_coin(raw):
             break
     return _COIN_ALIAS.get(s, s) or None
 
-def resolve_coin(raw):
-    """返回 (base, 是否在币安 USDT-M 清单里)"""
+# ===== 倍数合约（用户 2026-12-02 要求：1000 后面加币种名称的必须能过，不能漏）=====
+# 币安为缩短小数位，把低价币挂成 1000PEPE / 1000SHIB / 1000BONK …，
+# 甚至 1000000MOG、1MBABYDOGE。信号里博主写的是裸币种（PEPE），价格也是**裸币价格**
+# （0.0000034507），而合约报价是 0.0034507 → 必须一起换算，否则入场/止损全错 1000 倍。
+# 规则：
+#   ① 精确匹配优先：CATUSDT 与 1000CATUSDT 同时存在时，信号写 CAT 就是 CATUSDT，不换算；
+#   ② 精确匹配没有才补前缀，**倍数随合约一起返回**；
+#   ③ 写法本身已带前缀（1000PEPE）→ 不再补、不再换算（文字价本来就是合约价）。
+_MULT_PREFIXES = (("1000000", 1000000), ("1M", 1000000), ("1000", 1000))
+
+
+def resolve_coin_ex(raw):
+    """返回 (合约 base, 是否在币安 USDT-M 清单里, 价格倍数)"""
     b = norm_coin(raw)
     if not b:
-        return None, False
-    return b, ((not _SYMS) or (b in _SYMS))
+        return None, False, 1
+    if not _SYMS:
+        return b, True, 1
+    if b in _SYMS:
+        return b, True, 1
+    for pre, k in _MULT_PREFIXES:
+        if b.startswith(pre):
+            continue                    # 写法本来就叫 1000X 但清单里没有 → 不猜
+        if (pre + b) in _SYMS:
+            return pre + b, True, k
+    return b, False, 1
+
+
+def _mult_by_contract(coin):
+    """从合约名反推倍数 —— 只在调用方没给 `_mult` 时兜底（例如调用方直接传了 1000PEPE）。
+    判据：前缀去掉后的裸名**不在**清单里（说明原始信号写的是裸币种，价格也是裸币价）。"""
+    c = str(coin or "").upper()
+    for pre, k in _MULT_PREFIXES:
+        if c.startswith(pre) and len(c) > len(pre):
+            bare = c[len(pre):]
+            if not _SYMS or bare not in _SYMS:
+                return k
+    return 1
+
+
+def resolve_coin(raw):
+    """返回 (base, 是否在币安 USDT-M 清单里)"""
+    c, ok, _k = resolve_coin_ex(raw)
+    return c, ok
 
 # ---------------- 快速解析（常见模板秒出结果，避免每次等 AI）----------------
 _SYMS = set()
@@ -2867,6 +2978,33 @@ try:
         if x.endswith("USDT"): _SYMS.add(x[:-4])
 except Exception:
     pass
+
+
+def refresh_symbols_live():
+    """用交易所**实时**合约清单覆盖本地快照（fapi_symbols.json 是历史快照，新上市会漏）。
+
+    🆕 2026-12-02：用户要求"1000 开头的这种必须能过、不能漏" —— 前提是清单本身得是新的。
+    失败就沿用快照，绝不影响启动。
+    """
+    global _SYMS
+    try:
+        ex = requests.get("https://fapi.binance.com/fapi/v1/exchangeInfo", timeout=25).json()
+    except Exception as e:
+        log("   ⚠️ 实时合约清单拉取失败（沿用本地快照 %d 个）：%s" % (len(_SYMS), str(e)[:80]))
+        return
+    _live = set()
+    for _s in ex.get("symbols", []):
+        _sym = str(_s.get("symbol") or "").upper()
+        if not _sym.endswith("USDT") or "_" in _sym:
+            continue                      # 排除季度合约（BTCUSDT_261225）
+        if _s.get("status") not in (None, "TRADING"):
+            continue                      # 排除已下架/待下架
+        _live.add(_sym[:-4])
+    if len(_live) >= 50:
+        _SYMS = _live
+        log("   📚 已载入 %d 个币安 USDT-M 合约（**实时清单**，覆盖本地快照）" % len(_SYMS))
+    else:
+        log("   ⚠️ 实时合约清单异常偏少（%d 个）→ 沿用本地快照" % len(_live))
 
 # ===== B10 残留修复：模板「Going long <X>」里 X 位置可能是个英文常用词 =====
 # ONUSDT / ATUSDT / THEUSDT / INUSDT / SOUSDT … 都是币安真实合约，所以「Going long on UNI」
@@ -2939,7 +3077,10 @@ def _ua_parse(txt):
     if m:
         coin = m.group(2).upper()
         tps = sorted({_num(v) for _, v in re.findall(r"TP(\d):\s*\$?\s*([\d,]+(?:\.\d+)?)", t)})
-        return {"kind": "tp_add", "coin": UA_ALIAS.get(coin, coin), "tps": tps[:3]}
+        # 🆕 2026-12-02：倍数合约归一（PEPE→1000PEPE 等），倍数交给 merge_pending 换算
+        _uc, _uok, _um = resolve_coin_ex(UA_ALIAS.get(coin, coin))
+        return {"kind": "tp_add", "coin": _uc or coin, "_mult": (_um if _uok else 1),
+                "tps": tps[:3]}
     cm = _UA_CARD.search(t)
     if cm:
         coin = cm.group(1).upper()
@@ -2949,7 +3090,8 @@ def _ua_parse(txt):
         if not em or not sm:
             return None
         tps = sorted({_num(v) for _, v in re.findall(r"TP(\d):\s*\$?\s*([\d,]+(?:\.\d+)?)", t)})
-        return {"kind": "open", "coin": UA_ALIAS.get(coin, coin), "dir": d,
+        _uc, _uok, _um = resolve_coin_ex(UA_ALIAS.get(coin, coin))
+        return {"kind": "open", "coin": _uc or coin, "dir": d, "_mult": (_um if _uok else 1),
                 "entry": _num(em.group(1)), "stop": _num(sm.group(1)), "tps": tps[:3]}
     low = t.lower()
     if ("stops be" in low or "sl moved to breakeven" in low or "move stops be" in low
@@ -2964,6 +3106,9 @@ def fast_parse(txt):
     """只匹配博主常用模板；命中即返回，未命中返回 None（交给 AI 解析）"""
     _ltt = _fast_parse_ltt(txt)          # 🆕 ltt 群繁体卡片格式优先（本地正则，0 AI 调用）
     if _ltt:
+        # 🆕 2026-12-02：倍数合约（PEPE → 1000PEPE）在这里定型，文字价换算交给 merge_pending
+        _ltt["coin"], _ltt_ok, _ltt_m = resolve_coin_ex(_ltt.get("coin"))
+        _ltt["_mult"] = _ltt_m if _ltt_ok else 1
         return _ltt
     raw = None
     dirc = None
@@ -3003,11 +3148,12 @@ def fast_parse(txt):
             raw = c2
     if raw is None:
         return None
-    coin, ok = resolve_coin(raw)
+    coin, ok, _cm = resolve_coin_ex(raw)
     if not coin or not ok or coin in ("LONG", "SHORT"):
         c2 = find_coin_in_text(txt)
         if c2:
-            coin, ok = c2, True
+            # 清单里直接找到的完整合约名（含 1000PEPE 这种）→ 文字价就是合约价，倍数=1
+            coin, ok, _cm = c2, True, 1
     if not coin or not ok:
         return None                       # 币种规范化后不在币安 USDT-M 清单里 → 交给 AI/待确认
     if not dirc:
@@ -3175,7 +3321,7 @@ def fast_parse(txt):
             "entry_is_cmp": bool(re.search(r"\bCMP\b|市价|现价", txt, re.I)),
             "add_price": add, "stop": stop, "targets": tps,
             "tp_on_chart": bool(re.search(r"TPs?\s+above|止盈在?上方|止盈位在上方", txt, re.I)),
-            "type": "open", "manage_action": None, "_fast": True}
+            "type": "open", "manage_action": None, "_fast": True, "_mult": _cm}
 
 # 止盈类关键词计数：用来判断"快速解析是不是可疑地少读了档位"
 _TPKW_RE = re.compile(r"止盈|目标位?|targets?|(?:TP|Tp|tp)\s?\d?", re.I)
@@ -3214,6 +3360,39 @@ def merge_pending(coin, group, info=None, chart=None, imgs=None, t_sig=0, txt=""
         p.update({k: stamps[k] for k in ("t_img", "t_parse", "t_chart") if k in stamps})
     p["deadline"] = time.time() + PENDING_WAIT
     if info:
+        # ===== 🆕 2026-12-02：倍数合约（PEPE→1000PEPE）的文字价 → 合约价，**只在这里换一次** =====
+        # 为什么放在 merge_pending：单币 / 多币种 / UA 卡片 / AI 四条路径最终都从这里入池，
+        # 只改一处就不会出现"某条路径忘了换算"。图上读到的价格**不换算**（图是合约报价），
+        # 所以 chart 参数不经过这里。
+        _m = 1.0
+        try:
+            # 调用方给了 _mult 就用它（1 也是有效值：显式写了 1000PEPE 就是合约价）；
+            # 没给才从合约名兜底反推 —— 宁可漏一次换算被校验拒绝，也绝不静默按裸币价下单。
+            _m = float(info.get("_mult") or 0) or float(_mult_by_contract(coin))
+        except Exception:
+            _m = 1.0
+        if _m > 1:
+            _sc = dict(info)
+            for _k in ("entry", "stop", "add_price"):
+                if isinstance(_sc.get(_k), (int, float)):
+                    _sc[_k] = float(_sc[_k]) * _m
+            for _k in ("entryRange", "stopRange"):
+                if isinstance(_sc.get(_k), (list, tuple)) and len(_sc[_k]) == 2:
+                    _sc[_k] = [float(_sc[_k][0]) * _m, float(_sc[_k][1]) * _m]
+            if isinstance(_sc.get("entryLegs"), (list, tuple)):
+                _sc["entryLegs"] = [float(x) * _m for x in _sc["entryLegs"]
+                                    if isinstance(x, (int, float))]
+            if isinstance(_sc.get("targets"), (list, tuple)):
+                _sc["targets"] = [float(x) * _m for x in _sc["targets"]
+                                  if isinstance(x, (int, float))]
+            if isinstance(_sc.get("targetRanges"), (list, tuple)):
+                _sc["targetRanges"] = [[float(a) * _m, float(b) * _m]
+                                       for a, b in _sc["targetRanges"]
+                                       if isinstance(a, (int, float)) and isinstance(b, (int, float))]
+            info = _sc
+            p["_mult"] = _m
+            log("   ↳ 倍数合约换算：%s 文字价 ×%g → 合约价（开仓 %s ｜ 止损 %s ｜ 止盈 %s）"
+                % (coin, _m, info.get("entry"), info.get("stop"), info.get("targets")))
         # ⚠️ 2026-09-15 实测发现（真 bug）：`entry_is_cmp`（文本写 CMP/现价/市价）**从来没有被
         #    拷进待确认池** —— merge_pending 只拷了 entry/stop/targets 等字段，于是
         #    finalize_pending 里那句 `if p.get("entry_is_cmp")` 是**死代码**：
@@ -3269,7 +3448,14 @@ def merge_pending(coin, group, info=None, chart=None, imgs=None, t_sig=0, txt=""
                 pass
         s = info.get("stop")
         if (not _sr_used) and isinstance(s, (int, float)) and p["stop"] is None:
-            p["stop"] = float(s); p["stop_src"] = "消息文字"
+            if float(s) > 0:
+                p["stop"] = float(s); p["stop_src"] = "消息文字"
+            else:
+                # 🆕 2026-12-02（审查 P0-2）：止损被读成 0 绝不能当"已读到" ——
+                #   0 会绕过临止损（判断用的是 `is None`），也绕过方向校验（`and stop` 为假），
+                #   最后 open_full_position 因 stop<=0 不挂止损 → **开仓即裸奔且无告警**。
+                log("   ⚠️ 读到止损=0（小数点被逗号/全角符号切断？）→ 当**未读到**处理，走临止损")
+                p["stop_src"] = "止损读成 0 → 已丢弃"
         # ===== 百分比止损（用户规则 5）=====
         _sp = info.get("stopPct")
         if isinstance(_sp, (int, float)) and 0 < float(_sp) < 90 and p.get("stop_pct") is None:
@@ -3891,6 +4077,19 @@ def _fmt_num(x):
         return str(x)
 
 
+def _plain_num(x):
+    """定点写法的数字字符串（**不用科学计数法**）—— 用于"这个价在原文里找得到吗"的核对。
+
+    🆕 2026-12-02 实测：`%.8g` 会把 0.0000034507 格式化成 `3.4507e-06`，
+    原文里永远找不到 → 实盘会把**合法的小价格信号**误判成"疑似读错"直接拒掉。
+    0.0000034507 → '0.0000034507'；77765.0 → '77765'。"""
+    try:
+        s = ("%.12f" % float(x)).rstrip("0").rstrip(".")
+        return s or "0"
+    except Exception:
+        return str(x)
+
+
 def _plan_score(p):
     """待确认参数的「完整度」打分 —— 用来防止**更差的解析覆盖掉更好的解析**（B11 实测事故）。
     19:03 UNI：先由图读到好的（开仓=6.513 止损=6.396 止盈=[9.289]），
@@ -4271,8 +4470,13 @@ def _parse_quote_update(txt):
         tps = [float(x) for x in re.findall(r"[\d]+(?:\.[\d]+)?", tp_part)]
         stop = float(um.group(2))
     cost = ("成本損" in b) or ("成本损" in b) or ("保本" in b)
+    # 🆕 2026-12-02：倍数合约归一（#PEPE → 1000PEPE），倍数交给 _apply_quote_update 统一换算
+    _qc, _qok, _qm = resolve_coin_ex(coin)
+    if _qok and _qc:
+        coin = _qc
     return {"coin": coin, "dir": "LONG" if qm.group(2) == "多" else "SHORT",
             "qentry": qentry, "tps": tps, "stop": stop, "cost": cost,
+            "_mult": (_qm if _qok else 1),
             "body": b, "any": bool(re.search(r"止盈|止損|止损|拿下|觸發|触发|翻倍|進場|盈利", b))}
 
 
@@ -4447,12 +4651,65 @@ def _card_apply(coin, tr, new_stop):
 def _apply_quote_update(g, upd):
     """把更新并进「持仓/待确认/待审批」；**绝不新建信号**（用户 2026-11-12 要求）。"""
     coin = upd["coin"]
+    # 🆕 2026-12-02：倍数合约（1000PEPE…）的止盈/止损卡里是**裸币价**（0.000003547），
+    #   而持仓/挂单都是合约价（0.003547）。这里统一换算一次 —— 不换的后果不是"没生效"，
+    #   而是把 0.000003547 当成止盈价挂上去 → 现价本来就高于它 → **立刻被判成止盈成交**。
+    _mu = 1.0
+    try:
+        _mu = float(upd.get("_mult") or 0) or float(_mult_by_contract(coin))
+    except Exception:
+        _mu = 1.0
+    if _mu > 1 and (upd.get("stop") is not None or upd.get("tps")):
+        # ⚠️ 量级自检（审查 P0-1）：倍数是从**币种名**推断出来的，一旦卡片本来就是合约价，
+        #   乘上去就是 1000 倍错价 —— 而错价会被 sync_sl **直接挂到交易所**，
+        #   看门狗又只查"有没有止损单"→ 结果是"有一个永不触发的止损" = 静默裸奔。
+        #   规则：换算后的值必须贴近市价；不贴近就先试原值；两者都不贴近 → 整条拒绝。
+        _mk = None
+        try:
+            _mk = float(bexec.mark_price(coin.upper() + "USDT"))
+        except Exception:
+            _mk = None
+        if _mk and _mk > 0:
+            _vals = ([float(upd["stop"])] if upd.get("stop") is not None else []) \
+                    + [float(t) for t in (upd.get("tps") or [])]
+
+            def _bad(_v):
+                try:
+                    return abs(float(_v) - _mk) / _mk > 0.5
+                except Exception:
+                    return True
+
+            _scaled_bad = any(_bad(float(v) * _mu) for v in _vals)
+            _raw_bad = any(_bad(v) for v in _vals)
+            if _scaled_bad and not _raw_bad:
+                log("   ↳ 卡片价量级自检：原值更贴近市价（%s）→ 不再乘 %g" % (_mk, _mu))
+                _mu = 1.0
+            elif _scaled_bad and _raw_bad:
+                notify("⚠️【卡片更新·已拒绝】%s 的止盈/止损卡价格与市价量级不符"
+                       "（换算前后都离市价 >50%%）→ **不挂单、不改止损**，请人工核对\n"
+                       "止损 %s ｜ 止盈 %s ｜ 市价 %.8g"
+                       % (coin, upd.get("stop"), upd.get("tps"), _mk))
+                log("   ⛔ 拒绝卡片更新：量级异常（stop=%s tps=%s mark=%s）"
+                    % (upd.get("stop"), upd.get("tps"), _mk))
+                return
+    if _mu > 1:
+        if upd.get("stop") is not None:
+            upd["stop"] = float(upd["stop"]) * _mu
+        if upd.get("tps"):
+            upd["tps"] = [float(t) * _mu for t in upd["tps"]]
+        if upd.get("qentry") is not None:
+            upd["qentry"] = float(upd["qentry"]) * _mu
+        upd["_mult"] = _mu
+        log("   ↳ 倍数合约换算（卡片更新）：%s 止盈/止损 ×%g → 止损 %s ｜ 止盈 %s"
+            % (coin, _mu, upd.get("stop"), upd.get("tps")))
     tr = open_pos_ref.get(coin)
     if tr:
         _changed = False
         if upd["stop"] is not None:
             _v = float(upd["stop"])
-            _ok_side = (_v < float(tr["entry"])) if tr["dir"] == "LONG" else (_v > float(tr["entry"]))
+            # 🆕 2026-12-02（审查 P0-2）：止损=0 绝不能写进持仓（0 会通过"方向校验"但根本挂不出去）
+            _ok_side = (_v > 0) and ((_v < float(tr["entry"])) if tr["dir"] == "LONG"
+                                     else (_v > float(tr["entry"])))
             if _ok_side:
                 tr["sl"] = _v; tr["sl_provisional"] = False
                 tr["stop_src"] = "博主止損卡"; _changed = True
@@ -4560,6 +4817,7 @@ def _apply_quote_update(g, upd):
         if upd["tps"]:
             _info["targets"] = upd["tps"]
         if _info:
+            _info["_mult"] = 1          # 上面已换算成合约价 → 禁止 merge_pending 再换一次
             merge_pending(coin, g, info=_info, txt="")
             log("   ↻ 待确认池 %s 收到止盈止损卡 → 已合并" % coin)
         if upd["cost"] and PENDING.get(coin, {}).get("entry"):
@@ -4581,7 +4839,9 @@ def _apply_quote_update(g, upd):
     # 没找到原信号 → 用引用里的开仓价重建待确认（不静默丢）
     if upd["stop"] is not None or upd["tps"]:
         merge_pending(coin, g, info={"coin": coin, "direction": upd["dir"], "entry": upd["qentry"],
-                                     "stop": upd["stop"], "targets": upd["tps"]}, txt=upd["body"][:200])
+                                     "stop": upd["stop"], "targets": upd["tps"],
+                                     "_mult": 1},   # 上面已换算成合约价 → 禁止再乘一次（审查 P1-1）
+                      txt=upd["body"][:200])
         log("   ↻ %s 收到止盈止损卡但没找到原信号 → 按引用重建待确认（开仓价 %s）" % (coin, upd["qentry"]))
 
 
@@ -4894,12 +5154,22 @@ def finalize_pending(open_pos):
                 _nums.append(("止损", p.get("stop")))
             _nums += [("止盈%d" % (i + 1), t) for i, t in enumerate(tps)] if not tp_fallback else []
             _miss = []
+            _pm = 1.0
+            try:
+                _pm = float(p.get("_mult") or 1) or 1.0
+            except Exception:
+                _pm = 1.0
             for _n, _v in _nums:
                 if _v is None:
                     continue
-                _s = ("%.8g" % float(_v))
-                if (_s not in _raw) and (_s.rstrip("0").rstrip(".") not in _raw):
-                    _miss.append("%s=%s" % (_n, _s))
+                # 🆕 2026-12-02：定点写法（小价格不再被 %.8g 变成科学计数法而误拒）；
+                #   倍数合约同时接受"合约价"和"原文裸币价"两种写法（除以倍数）——
+                #   防幻觉的本意（数字必须真的在原文里）不变。
+                _cands = {_plain_num(_v), ("%.8g" % float(_v)).rstrip("0").rstrip(".")}
+                if _pm > 1:
+                    _cands.add(_plain_num(float(_v) / _pm))
+                if not any((c and c in _raw) for c in _cands):
+                    _miss.append("%s=%s" % (_n, _plain_num(_v)))
             if _miss:
                 notify("【信号·拒绝·实盘】%s：这些价格在原文里找不到（疑似读错/被换算过）：%s\n原文：%s"
                        % (coin, "、".join(_miss), (_raw[:160] or "")))
@@ -6825,6 +7095,11 @@ def main():
     last_id = {}
     open_pos = open_pos_ref          # 指令系统与主循环共用同一个持仓字典
     load_runtime()
+    # 🆕 2026-12-02：合约清单用交易所实时数据（新上市/1000 前缀币不漏）
+    try:
+        refresh_symbols_live()
+    except Exception as _e:
+        log("   ⚠️ 刷新合约清单异常（沿用快照）：%s" % str(_e)[:100])
 
     # ===== 🆕 启动前必备项检查：缺了就**大声失败** =====
     # 为什么必须有：一次真实故障的病根不是“文件还是环境变量”，
@@ -7363,7 +7638,10 @@ def main():
                         mid = r["id"]
                         t_sig = _row_t_sig(r)
                         when = datetime.datetime.fromtimestamp(t_sig, CST).strftime("%m-%d %H:%M:%S")
-                        txt = strip_sender_prefix(r["text"])   # 去掉行首的发送者名（"自定义机器人 BOT" 里的 BOT 是真实交易对，会误导币种识别）
+                        # 🆕 2026-12-02：先把欧式小数逗号规范化（「0,000003322」→ 0.000003322），
+                        #   否则止损会被读成 0 → 退化成 5% 临止损。放在这里 = 后续解析/原文核对/通知
+                        #   看到的是**同一份文本**，不会出现"解析用一份、核对用另一份"。
+                        txt = _fix_comma_decimal(strip_sender_prefix(r["text"]))   # 去掉行首的发送者名（"自定义机器人 BOT" 里的 BOT 是真实交易对，会误导币种识别）
                         LAST_MSG_TS[0] = time.time()           # 失联看门狗用：只要抓到任何一条消息就刷新
                         log("[%s] 发现新消息 | 发出=%s | %s" % (g, when, txt[:110]))
                         if int(mid) in SEEN:
@@ -7495,6 +7773,11 @@ def main():
                                 else:
                                     log("   ↳ 多币种分支：图已读但没读出可用点位（不静默丢）")
                             for _c, _seg in _segs:
+                                # 🆕 2026-12-02：多币种分支的币种也要走倍数合约归一（PEPE→1000PEPE）
+                                _c, _c_ok, _c_mult = resolve_coin_ex(_c)
+                                if not _c_ok:
+                                    log("   ↳ 多币种分支：%s 不在币安 USDT-M 清单 → 跳过" % _c)
+                                    continue
                                 _cf = fast_parse(_seg) or {}
                                 if AI_FIRST[0]:
                                     # AI 优先模式下，多币种的每一段也走 AI 主解析 + 反幻觉校验
@@ -7519,6 +7802,7 @@ def main():
                                 if _mc_chart.get("ok") and not _use_chart:
                                     log("   ↳ 多币种分支：图上的币种(%s)与这一段(%s)不一致 → 只留图、不用图上的点位"
                                         % (_mc_meta.get("coin") or "-", _c))
+                                _ci["_mult"] = _ci.get("_mult") or _c_mult
                                 _pp = merge_pending(_c, g, info=_ci, txt=_seg, chart=_use_chart,
                                                     imgs=(imgs if _use_chart else None),
                                                     t_sig=t_sig, stamps={"found": t_found, "img": 0.0,
@@ -7584,6 +7868,7 @@ def main():
                                                                      "stop": _ua["stop"],
                                                                      "targets": _ua["tps"],
                                                                      "dir": _ua["dir"],
+                                                                     "_mult": _ua.get("_mult", 1),
                                                                      "entry_src": "UA卡片"},
                                               t_sig=0, txt=txt)
                                 PENDING[_ua["coin"]]["dir"] = _ua["dir"]
@@ -7591,7 +7876,8 @@ def main():
                             elif _ua.get("kind") == "tp_add":
                                 _d0 = (open_pos_ref.get(_ua["coin"]) or {}).get("dir") or "LONG"
                                 _apply_quote_update(g, {"coin": _ua["coin"], "dir": _d0, "qentry": None,
-                                                        "tps": _ua["tps"], "stop": None, "cost": False})
+                                                        "tps": _ua["tps"], "stop": None, "cost": False,
+                                                        "_mult": _ua.get("_mult", 1)})
                             elif _ua.get("kind") == "be":
                                 _d0 = (open_pos_ref.get(_ua["coin"]) or {}).get("dir") or "LONG"
                                 _apply_quote_update(g, {"coin": _ua["coin"], "dir": _d0, "qentry": None,
@@ -7658,7 +7944,14 @@ def main():
                                    _vf.get("batch_only"), _vf.get("dropped"),
                                    (" ｜ 色框=%s" % _gg.get("boxes") if _gg.get("used") else "")))
                         raw_coin = info.get("coin")
-                        coin, coin_ok = (resolve_coin(raw_coin) if raw_coin else (None, False))
+                        coin, coin_ok, _m_res = (resolve_coin_ex(raw_coin) if raw_coin
+                                                 else (None, False, 1))
+                        # 🆕 2026-12-02：倍数合约的倍数在这里定下来（解析器已定过的优先，别重复乘）
+                        if isinstance(info, dict) and coin:
+                            info["_mult"] = info.get("_mult") or _m_res
+                            if float(info.get("_mult") or 1) > 1:
+                                log("   🔢 %s 是 %g 倍合约 → 文字裸币价自动 ×%g（不改原文核对）"
+                                    % (coin, float(info["_mult"]), float(info["_mult"])))
                         if raw_coin and coin and not coin_ok:
                             log("   ⚠️ 币种 %s（原文写法 %s）不在币安 USDT-M 清单里" % (coin, raw_coin))
                             notify("【信号·不支持】%s\n币安 USDT-M 没有这个币种的合约（原文写法：%s）\n我们只交易 USDT 计价的合约。\n原文：%s"
@@ -7700,9 +7993,17 @@ def main():
                             log("   ↳ 判定为博主管理类消息但无明确动作 → 不动作：%s" % txt[:80])
                             continue
                         if _act:
+                            # 🆕 2026-12-02（用户要求）：**无币种的管理指令直接过滤、不推送**。
+                            #   实测噪声：「翻倍 穩健可減倉提損」没有币种 → 以前会推一条「动作：减仓｜币种：?」。
+                            #   唯一例外 close_all（全部平仓）：它本身就是"对全部仓位"的意思，
+                            #   对持仓是有效风险信息，保留（文案写「全部持仓」而不是「?」）。
+                            if not coin and _act != "close_all":
+                                log("   ↳ 无币种管理指令（%s）→ 按要求直接过滤、不推送：%s"
+                                    % (_act, txt[:80].replace("\n", " ")))
+                                continue
                             # 用户要求：术语一律中文（原来推的是 close_all 这种英文）
                             notify("【博主指令】%s\n群：%s  时间：%s\n动作：%s\n原文：%s"
-                                   % (coin or "?", g, when, _ACT_CN.get(_act, _act), txt[:200]))
+                                   % (coin or "全部持仓", g, when, _ACT_CN.get(_act, _act), txt[:200]))
                             continue
                         # （结单/止盈止损通报 已在上面第 ① 挡处理，这里不再重复判断）
                         if coin and dirc in ("LONG", "SHORT") and _text_info:
