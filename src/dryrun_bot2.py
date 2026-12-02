@@ -3346,9 +3346,64 @@ def _fast_parse_ltt(txt):
 
 UA_GROUP = "UA-nurseneil2群-姆少聚合"
 UA_DRYRUN = [True]          # 🆕 先只解析、不下单；确认无误后改 False
-UA_ALIAS = {"PUMPFUN": "PUMP"}   # BEAMX 在币安就叫 BEAMX，不需要映射
-_UA_CARD = re.compile(r"(?m)^([A-Za-z0-9]+)/USDT\s+(LONG|SHORT)\s*\(Leverage\)")
+UA_ALIAS = {"PUMPFUN": "PUMP", "INJECTIVE": "INJ", "PEPE": "PEPE"}   # 仅这两个写法需要映射
+# 🆕 2026-12-02（按 236 条 UA 历史消息总结出的真实模板）：
+#   T1 标准卡片：COIN/USDT LONG (Leverage) + Entry/Stop Loss (+Entries/TPs)
+#   T1b 破折号卡片：COIN/USDT — LONG (Leverage)（"SYRUP/USDT — LONG" 这种，旧正则匹配不到 → 漏单）
+#   T2 文本开仓：Longing/Longed/Going (to) long X here at CMP … stops … dca
+#   T2b 文本开仓：Taking an INJ long here at CMP …
+#   T2c 计划入场：Going to long some WLD at 0.5304, 4H close under 0.5125
+#   T3 现货（不支持）：Buying some spot HBAR here at 0.0864…
+_UA_CARD = re.compile(r"(?m)^([A-Za-z0-9]{2,15})\s*/\s*USDT\s*[—–\-]?\s*(LONG|SHORT)\s*\(Leverage\)", re.I)
 _UA_TPADD = re.compile(r"(\d+)\s+TPs?\s+Added:\s*([A-Za-z0-9]+)/USDT")
+_UA_SPOT = re.compile(r"(?:buying|bought)\s+(?:some\s+)?spot\s+\$?([A-Za-z0-9]{2,12})", re.I)
+_UA_VERB = re.compile(r"(Longing|Longed|Going\s+(?:to\s+)?long|Shorting|Shorted|Going\s+(?:to\s+)?short)", re.I)
+_UA_TAKE = re.compile(r"Taking\s+(?:an?\s+)?([A-Za-z0-9]{2,12})\s+(long|short)", re.I)
+_UA_SKIP_TOK = {"SOME", "A", "AN", "THE", "MORE", "MY", "THIS", "THAT", "IT", "HERE",
+                "NOW", "FEW", "LONG", "SHORT", "AT", "ON", "IN", "TO", "OF", "FOR"}
+
+
+def _ua_stop(t):
+    for pat in (r"(?:close\s+)?under\s+\$?([\d,]+(?:\.\d+)?)",
+                r"stops?\s*(?:at|is|:|：)?\s*\$?([\d,]+(?:\.\d+)?)",
+                r"\bSL\b\s*(?:at|is|:|：)?\s*\$?([\d,]+(?:\.\d+)?)"):
+        m = re.search(pat, t, re.I)
+        if m:
+            return float(m.group(1).replace(",", ""))
+    return None
+
+
+def _ua_text_open(t):
+    """文本型开仓（T2/T2b/T2c）。返回 (coin, dir, entry_or_None, stop, dca) 或 None。"""
+    low = t.lower()
+    # 必须像"现价/这里"或"at <价格>"，否则是闲聊（"Still long VVV guys" 这种不算新开仓）
+    if not ("cmp" in low or "here" in low or re.search(r"\bat\s+\$?[\d]", t)):
+        return None
+    coin, d, entry = None, None, None
+    m = _UA_VERB.search(t)
+    if m:
+        d = "SHORT" if "short" in m.group(1).lower() else "LONG"
+        for tok in re.findall(r"\$?([A-Za-z0-9]{2,15})", t[m.end():]):
+            if tok.upper() in _UA_SKIP_TOK:
+                continue
+            coin = tok.upper()
+            break
+        em = re.search(r"\bat\s+\$?([\d,]+(?:\.\d+)?)", t, re.I)
+        if em and "going to" in low:
+            entry = float(em.group(1).replace(",", ""))
+    else:
+        m2 = _UA_TAKE.search(t)
+        if not m2:
+            return None
+        coin = m2.group(1).upper()
+        d = "SHORT" if m2.group(2).lower() == "short" else "LONG"
+    if not coin or not d:
+        return None
+    dca = None
+    dm = re.search(r"dca[^\d]{0,30}([\d,]+(?:\.\d+)?)", t, re.I)
+    if dm:
+        dca = float(dm.group(1).replace(",", ""))
+    return coin, d, entry, _ua_stop(t), dca
 
 
 def _ua_parse(txt):
@@ -3382,6 +3437,23 @@ def _ua_parse(txt):
         for c in list(open_pos_ref.keys()):
             if c.upper() in t.upper():
                 return {"kind": "be", "coin": c}
+    # T3 现货：识别出来但**不跟**（我们只做 USDT-M 永续）
+    sm = _UA_SPOT.search(t)
+    if sm:
+        return {"kind": "spot", "coin": sm.group(1).upper(), "text": t[:200]}
+    # T2/T2b/T2c 文本开仓
+    to = _ua_text_open(t)
+    if to:
+        coin, d, entry, stop, dca = to
+        _uc, _uok, _um = resolve_coin_ex(UA_ALIAS.get(coin, coin))
+        if not _uok:
+            # ⚠️ 文本里抓到的"币"不在币安清单（比如 AGAIN / SOME）→ 当误读，忽略，
+            #    绝不拿它去开仓（这条规则就是被 "missed it again" 这种词坑出来的）。
+            return None
+        return {"kind": "open", "coin": _uc or coin, "dir": d,
+                "_mult": (_um if _uok else 1), "entry": entry,
+                "entry_is_cmp": entry is None, "stop": stop, "tps": [],
+                "add": dca, "src": "UA文本"}
     return None
 
 
@@ -8216,13 +8288,22 @@ def main():
                                 elif _ua.get("kind") == "be":
                                     notify("【UA解析·测试】%s 移保本" % _ua["coin"])
                                 continue
+                            if _ua.get("kind") == "spot":
+                                # 🆕 2026-12-02：现货喊单不跟（只做 USDT-M 永续），但提醒一声
+                                notify("【UA·现货信号不跟】%s\n这是现货喊单，机器人只做 USDT-M 永续合约；"
+                                       "想买现货请自己去操作。\n原文：%s"
+                                       % (_ua.get("coin"), (txt or "")[:160]))
+                                log("   ℹ️ [UA] 现货信号 → 不跟单（已提醒）：%s" % _ua.get("coin"))
+                                continue
                             if _ua.get("kind") == "open":
                                 merge_pending(_ua["coin"], g, info={"entry": _ua["entry"],
                                                                      "stop": _ua["stop"],
                                                                      "targets": _ua["tps"],
                                                                      "dir": _ua["dir"],
+                                                                     "add_price": _ua.get("add"),
+                                                                     "entry_is_cmp": bool(_ua.get("entry_is_cmp")),
                                                                      "_mult": _ua.get("_mult", 1),
-                                                                     "entry_src": "UA卡片"},
+                                                                     "entry_src": _ua.get("src") or "UA卡片"},
                                               t_sig=0, txt=txt)
                                 PENDING[_ua["coin"]]["dir"] = _ua["dir"]
                                 log("   [UA] 卡片入池：%s %s" % (_ua["coin"], _ua["dir"]))
