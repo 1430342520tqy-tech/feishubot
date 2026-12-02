@@ -3382,9 +3382,9 @@ _UA_SKIP_TOK = {"SOME", "A", "AN", "THE", "MORE", "MY", "THIS", "THAT", "IT", "H
 
 
 def _ua_stop(t):
-    for pat in (r"(?:close\s+)?under\s+\$?([\d,]+(?:\.\d+)?)",
-                r"stops?\s*(?:at|is|:|：)?\s*\$?([\d,]+(?:\.\d+)?)",
-                r"\bSL\b\s*(?:at|is|:|：)?\s*\$?([\d,]+(?:\.\d+)?)"):
+    for pat in (r"(?:close\s+)?under\s+\$?(\d[\d,]*(?:\.\d+)?)",
+                r"stops?\s*(?:at|is|:|：)?\s*\$?(\d[\d,]*(?:\.\d+)?)",
+                r"\bSL\b\s*(?:at|is|:|：)?\s*\$?(\d[\d,]*(?:\.\d+)?)"):
         m = re.search(pat, t, re.I)
         if m:
             return float(m.group(1).replace(",", ""))
@@ -3406,7 +3406,7 @@ def _ua_text_open(t):
                 continue
             coin = tok.upper()
             break
-        em = re.search(r"\bat\s+\$?([\d,]+(?:\.\d+)?)", t, re.I)
+        em = re.search(r"\bat\s+\$?(\d[\d,]*(?:\.\d+)?)", t, re.I)
         if em and "going to" in low:
             entry = float(em.group(1).replace(",", ""))
     else:
@@ -3418,7 +3418,7 @@ def _ua_text_open(t):
     if not coin or not d:
         return None
     dca = None
-    dm = re.search(r"dca[^\d]{0,30}([\d,]+(?:\.\d+)?)", t, re.I)
+    dm = re.search(r"dca[^\d]{0,30}(\d[\d,]*(?:\.\d+)?)", t, re.I)
     if dm:
         dca = float(dm.group(1).replace(",", ""))
     return coin, d, entry, _ua_stop(t), dca
