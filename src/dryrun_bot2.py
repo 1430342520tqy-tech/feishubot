@@ -129,6 +129,16 @@ def _poll_window_open(now=None):
         return amin <= cur < bmin
     except Exception:
         return True
+
+
+def _poll_window_all_day():
+    """窗口是不是覆盖整天（00:00-24:00）。全天候模式下禁止"进入窗口时清游标"。"""
+    try:
+        a = POLL_WIN[0].split(":")
+        b = POLL_WIN[1].split(":")
+        return int(a[0]) * 60 + int(a[1]) <= 0 and int(b[0]) * 60 + int(b[1]) >= 1440
+    except Exception:
+        return False
 MARGIN = 300.0
 LEV = 3
 NOTIONAL = MARGIN * LEV
@@ -414,14 +424,64 @@ def register_orphans_once(real=None):
         log("   [手工仓] 周期扫描跳过（读内存名单失败，绝不因此误登记）：%s" % str(_e)[:100])
         return []
     _new = []
+    _seen = set()
     for _sym in list(real):
         _c = str(_sym).upper()
         if _c.endswith("USDT"):
             _c = _c[:-4]
-        if not _c or _c in _paper or _c in _pend or _c in _ambig or _c in MANUAL_COINS:
+        if not _c or _c in _paper or _c in _pend or _c in _ambig:
             continue
-        MANUAL_COINS.add(_c)
-        _new.append(_c)
+        _seen.add(_c)
+        if _c not in MANUAL_COINS:
+            MANUAL_COINS.add(_c)
+            _new.append(_c)
+        # 🆕 2026-12-02：首次看到这笔手工仓 → 记录开仓快照（平仓时据此补台账）
+        if _c not in MANUAL_POS:
+            try:
+                _pos, _dirc, _entry, _qty, _lev = None, None, 0.0, 0.0, None
+                for _x in (bexec.positions(_sym) or []):
+                    _amt = float(_x.get("positionAmt") or 0)
+                    if abs(_amt) > 0:
+                        _pos = _x
+                        _dirc = str(_x.get("positionSide") or "").upper()
+                        if _dirc == "BOTH":
+                            _dirc = "LONG" if _amt > 0 else "SHORT"
+                        _entry = float(_x.get("entryPrice") or 0)
+                        _qty = abs(_amt)
+                        _lev = float(_x.get("leverage") or 0) or None
+                        break
+                if _pos is None:
+                    continue
+                _snap = _manual_open_snapshot(_c, _sym, _dirc or "LONG", _entry, _qty, _lev)
+                try:      # 记录当时的止损（交易所 STOP 触发价）；之后你改止损不追
+                    for _o in (bexec.open_algo_orders(_sym) or []):
+                        if "STOP" in str(_o.get("orderType") or "").upper():
+                            _snap["sl"] = float(_o.get("triggerPrice") or 0) or None
+                            break
+                except Exception:
+                    pass
+                MANUAL_POS[_c] = _snap
+                STATE_DIRTY[0] = True
+                log("   [手工仓] 开始跟踪 %s %s 数量 %s ｜ 开仓 %s ｜ 止损 %s ｜ 开仓时间 %s"
+                    % (_c, _snap["dir"], _snap["qty"], _snap["entry"], _snap["sl"],
+                       datetime.datetime.fromtimestamp(int(_snap["t_open_ts"]), CST)
+                       .strftime("%m-%d %H:%M:%S")))
+            except Exception as _e:
+                log("   [手工仓] 记录 %s 开仓快照失败（下轮再试）：%s" % (_c, str(_e)[:100]))
+    # 🆕 2026-12-02：平仓检测 —— 跟踪中的手工仓已无持仓 → 按流水补录台账
+    for _c in list(MANUAL_POS):
+        if _c in _seen:
+            continue
+        try:
+            _still = False
+            for _x in (bexec.positions(_c.upper() + "USDT") or []):
+                if abs(float(_x.get("positionAmt") or 0)) > 0:
+                    _still = True
+                    break
+            if not _still:
+                _finish_manual(_c)
+        except Exception as _e:
+            log("   [手工仓] %s 平仓检测异常（不动，下轮再试）：%s" % (_c, str(_e)[:100]))
     if _new:
         STATE_DIRTY[0] = True
         log("   [手工仓] 周期扫描新发现 %d 个孤儿仓 → 已自动登记为手工仓"
@@ -1003,6 +1063,10 @@ def watch_entries():
                 notify("【实盘·限价单不存在】%s %s 的限价单已不在交易所（可能被撤销/过期），未开仓 → 已移除该信号。"
                        % (coin, w["dir"]))
                 log("   ⚠️ [实盘] %s 限价单已不存在（未成交）→ 已放弃监听并移除纸面仓" % coin)
+                # 🆕 2026-12-02：没成交也要入台账
+                _record_unfilled(coin, w.get("group"), w.get("dir"),
+                                 signal_ts=w.get("signal_ts"), text=w.get("text") or "",
+                                 reason="限价单已不在交易所（被撤销/过期），未成交")
             elif filled_qty > 0 and any_live and now > w["deadline"]:
                 # 部分成交且超时：保留已成交部分，撤掉剩余，并告知
                 try:
@@ -1026,6 +1090,10 @@ def watch_entries():
                 notify("【实盘·限价未成交】%s %s 的限价单 4 小时内没成交，已撤单并**放弃该信号**。"
                        % (coin, w["dir"]))
                 log("   ⏰ [实盘] %s 限价单 4 小时未成交 → 撤单放弃" % coin)
+                # 🆕 2026-12-02：没成交也要入台账
+                _record_unfilled(coin, w.get("group"), w.get("dir"),
+                                 signal_ts=w.get("signal_ts"), text=w.get("text") or "",
+                                 reason="限价单 4 小时未成交，已撤单放弃")
         except Exception as e:
             log("   成交监听异常 %s: %s" % (coin, str(e)[:120]))
 
@@ -1038,6 +1106,104 @@ def watch_entries():
 # 所以：对账时把"交易所有仓、纸面无记录"的币记入 MANUAL_COINS，落盘保存；
 #       任何真实下单动作（开/平/减/移止损）遇到这些币 → **一律硬拦 + 告警**，绝不发单。
 MANUAL_COINS = set()
+
+# 🆕 2026-12-02（用户要求：手工仓也要记录）：手工仓跟踪表 coin -> 开仓快照。
+#   为什么不能只靠 open_pos：手工仓机器人不持有纸面仓，平仓时无记录可写；
+#   所以首次发现时按交易所成交明细还原开仓价/时间，平仓消失后按流水补一行台账。
+MANUAL_POS = {}
+
+
+def _manual_trades(sym, start_ms):
+    """该合约的成交明细（GET userTrades，只读）。"""
+    try:
+        return bexec._req("GET", "/fapi/v1/userTrades",
+                          {"symbol": sym, "startTime": int(start_ms), "limit": 1000},
+                          signed=True) or []
+    except Exception as e:
+        log("   [手工仓] 读成交明细失败：%s" % str(e)[:100])
+        return []
+
+
+def _manual_open_snapshot(coin, sym, dirc, entry, qty, lev):
+    """从成交明细还原"当前这笔手工仓"的开仓价/时间/数量。
+
+    做法：取最近 3 天成交，找到**最后一笔平仓**，其后的成交就是这笔仓的开仓成交
+    （含可能的加仓）。这样比"首次看到的时间"更接近真实开仓时间。
+    """
+    now_ms = int(time.time() * 1000)
+    trades = sorted(_manual_trades(sym, now_ms - 3 * 86400000),
+                    key=lambda x: int(x.get("time") or 0))
+    last_close = -1
+    for i, x in enumerate(trades):
+        if abs(float(x.get("realizedPnl") or 0)) > 1e-12:
+            last_close = i
+    opens = [x for x in trades[last_close + 1:]
+             if abs(float(x.get("realizedPnl") or 0)) <= 1e-12]
+    try:
+        t_open = int(opens[0]["time"]) // 1000 if opens else int(time.time())
+        q = sum(float(x.get("qty") or 0) for x in opens) or float(qty or 0)
+        px = ((sum(float(x.get("price") or 0) * float(x.get("qty") or 0) for x in opens) / q)
+              if q else float(entry or 0))
+    except Exception:
+        t_open, q, px = int(time.time()), float(qty or 0), float(entry or 0)
+    try:
+        lev = float(lev or 0) or None
+    except Exception:
+        lev = None
+    return {"dir": dirc, "entry": px, "qty": q, "lev": lev,
+            "margin": ((q * px) / lev) if (lev and px) else None,
+            "t_open_ts": t_open, "sl": None}
+
+
+def _finish_manual(coin):
+    """手工仓已确认平掉 → 按交易所流水补录一行台账（用户 2026-12-02 要求）。"""
+    info = MANUAL_POS.get(coin) or {}
+    sym = coin.upper() + "USDT"
+    t0 = int(info.get("t_open_ts") or time.time())
+    trades = sorted(_manual_trades(sym, (t0 - 60) * 1000),
+                    key=lambda x: int(x.get("time") or 0))
+    closes = [x for x in trades
+              if int(x.get("time") or 0) >= t0 * 1000 and abs(float(x.get("realizedPnl") or 0)) > 1e-12]
+    if not closes:
+        log("   [手工仓] %s 已无持仓，但还没找到平仓成交（可能刚平/流水延迟）→ 下轮再试" % coin)
+        return False
+    t_close = max(int(x["time"]) for x in closes) // 1000
+    try:
+        q = sum(float(x.get("qty") or 0) for x in closes)
+        px = (sum(float(x.get("price") or 0) * float(x.get("qty") or 0) for x in closes) / q) if q else None
+        realized = sum(float(x.get("realizedPnl") or 0) for x in closes)
+        fee = -sum(float(x.get("commission") or 0) for x in closes)
+    except Exception:
+        q, px, realized, fee = 0.0, None, 0.0, 0.0
+    net = _exchange_income_net(sym, (t0 - 60) * 1000, (t_close + 120) * 1000)
+    lev = float(info.get("lev") or 0) or 10
+    entry = float(info.get("entry") or 0)
+    qty = float(info.get("qty") or 0)
+    margin = float(info.get("margin") or 0) or ((qty * entry) / lev if (entry and qty) else 0)
+    tr = {"coin": coin, "dir": info.get("dir") or "LONG", "owner": "manual", "group": "手工",
+          "entry": entry, "sl": info.get("sl"), "sl_initial": info.get("sl"), "tps": [],
+          "t_open_ts": t0, "t_close_ts": t_close, "exit": px, "exit_why": "手动平仓",
+          "realized": realized, "fee": fee, "margin": margin, "lev": lev,
+          "signal_ts": None, "text": "", "stop_src": "手工设定",
+          "note": "手工仓：机器人按交易所持仓/成交自动补录"}
+    if isinstance(net, (int, float)):
+        tr["x_net"] = net
+    MANUAL_POS.pop(coin, None)
+    STATE_DIRTY[0] = True
+    _net_txt = ("%+.2f" % net) if isinstance(net, (int, float)) else "未知"
+    log("   [手工仓] %s 已平仓 → 台账补录：净 %s U（保证金 %.0fU ｜ 平仓价 %s）"
+        % (coin, _net_txt, margin, px))
+    if _STATS_OK:
+        try:
+            trade_stats.push_close(tr, log=log)
+        except Exception as e:
+            log("   ⚠️ 手工仓写台账失败（不影响交易）：%s" % str(e)[:120])
+    try:
+        notify("【手工仓·已平仓】%s %s\n净盈亏（交易所口径）：%s U\n已自动记入实盘台账"
+               % (coin, "做多" if str(tr["dir"]).upper() == "LONG" else "做空", _net_txt))
+    except Exception:
+        pass
+    return True
 
 
 def manual_guard(coin, action="真实下单"):
@@ -1250,7 +1416,8 @@ def _dump_lists():
     """三份风控名单一起落盘（与 `_restore_lists` **成对**）。"""
     return {"manual": _manual_dump(),          # 用户手工仓护栏（机器人不干涉）
             "ambig": _ambig_dump(),            # 归属待确认（同币两边都有、数量差很大）
-            "ambig_ack": _ambig_ack_dump()}    # 🆕 二轮 F4：归属问题**已答复**记录
+            "ambig_ack": _ambig_ack_dump(),    # 🆕 二轮 F4：归属问题**已答复**记录
+            "manual_pos": MANUAL_POS}          # 🆕 2026-12-02：手工仓跟踪快照（平仓补台账用）
 
 
 def _restore_lists(sv):
@@ -1272,6 +1439,10 @@ def _restore_lists(sv):
     for _c in (sv.get("ambig_ack") or []):
         if _c:
             AMBIG_ACK.add(str(_c).upper())
+    # 🆕 2026-12-02：手工仓跟踪快照（重启后仍能在平仓时补台账）
+    for _c, _v in (sv.get("manual_pos") or {}).items():
+        if _c and isinstance(_v, dict):
+            MANUAL_POS[str(_c).upper()] = _v
 
 
 def _ambig_prune(real_syms):
@@ -1713,22 +1884,60 @@ def _add_fee(tr, px_notional, rate, why):
     return f
 
 
+def _exchange_income_net(sym, start_ms, end_ms):
+    """交易所口径的真实净盈亏：REALIZED_PNL + COMMISSION + FUNDING_FEE 合计。
+
+    🆕 2026-12-02（用户要求「和交易所要一致」）：台账/日报一律用这个值，
+    本地估算（realized - fee）只在读不到交易所流水时兜底。"""
+    if not _BEXEC_OK:
+        return None
+    try:
+        cur = int(start_ms)
+        end = int(end_ms)
+        tot = 0.0
+        while cur < end:
+            nxt = min(end, cur + 7 * 86400000)
+            rows = bexec._req("GET", "/fapi/v1/income",
+                              {"symbol": sym, "startTime": cur, "endTime": nxt, "limit": 1000},
+                              signed=True) or []
+            for r in rows:
+                if r.get("incomeType") in ("REALIZED_PNL", "COMMISSION", "FUNDING_FEE"):
+                    tot += float(r.get("income") or 0)
+            cur = nxt
+        return round(tot, 6)
+    except Exception as e:
+        log("   ⚠️ 读交易所盈亏失败（退回本地估算）：%s" % str(e)[:100])
+        return None
+
+
 def _stat_close(tr):
-    """结单收尾：补结单时间 / 持仓时长 / 净盈亏，然后写飞书多维表格。
-    ⚠️ 只在【结单】时调用 —— 持仓中的单不统计（用户要求）。"""
+    """结单收尾：补结单时间 / 净盈亏（交易所口径），然后写飞书台账。
+    ⚠️ 只在【结单】时调用 —— **一定是结单后再统计**（用户 2026-12-02 再次强调）。"""
     tr["t_close_ts"] = int(time.time())
-    # ⚠️ 不再兼容"没有 t_open_ts 的旧仓"（本项目未上线，不存在这种记录，兼容已删）。
-    #    留 `or t_close_ts` 只为**防崩**：真缺字段时持仓时长记 0，不让整单结单断掉。
-    tr["hold_sec"] = tr["t_close_ts"] - int(tr.get("t_open_ts") or tr["t_close_ts"])
-    tr["pnl_net"] = round(float(tr.get("realized") or 0) - float(tr.get("fee") or 0), 6)
-    tr["margin"] = MARGIN
-    tr["lev"] = LEV
-    tr["notional"] = NOTIONAL
+    tr.setdefault("margin", MARGIN)
+    tr.setdefault("lev", LEV)
+    tr.setdefault("notional", NOTIONAL)
+    # 🆕 盈亏以交易所 income 为准（含手续费/资金费），读不到才退回本地估算
+    try:
+        _sym = str(tr.get("coin") or "").upper() + "USDT"
+        _s = (int(tr.get("t_open_ts") or tr["t_close_ts"]) - 60) * 1000
+        _e = (int(tr["t_close_ts"]) + 60) * 1000
+        _xn = _exchange_income_net(_sym, _s, _e)
+        if isinstance(_xn, (int, float)):
+            tr["x_net"] = _xn
+    except Exception:
+        pass
+    if isinstance(tr.get("x_net"), (int, float)):
+        tr["pnl_net"] = round(float(tr["x_net"]), 6)
+        _src = "交易所 income"
+    else:
+        tr["pnl_net"] = round(float(tr.get("realized") or 0) - float(tr.get("fee") or 0), 6)
+        _src = "本地估算"
     tr["exit_iso"] = datetime.datetime.fromtimestamp(tr["t_close_ts"], CST).strftime("%Y-%m-%d %H:%M:%S")
-    log("   ↳ 结单统计：持仓 %s ｜ 毛 %+.2fU ｜ 手续费 -%.2fU ｜ 净 %+.2fU ｜ 收益率 %+.2f%%（按保证金 %.0fU）"
-        % (trade_stats._hold_text(tr["hold_sec"]) if _STATS_OK else "%ds" % tr["hold_sec"],
-           float(tr.get("realized") or 0), float(tr.get("fee") or 0), tr["pnl_net"],
-           (tr["pnl_net"] / MARGIN * 100) if MARGIN else 0, MARGIN))
+    log("   ↳ 结单统计（%s）：毛 %+.2fU ｜ 手续费 -%.2fU ｜ 净 %+.2fU ｜ 收益率 %+.2f%%（保证金 %.0fU）"
+        % (_src, float(tr.get("realized") or 0), float(tr.get("fee") or 0), tr["pnl_net"],
+           (tr["pnl_net"] / float(tr.get("margin") or MARGIN) * 100) if tr.get("margin") else 0,
+           float(tr.get("margin") or MARGIN)))
     try:      # 风控：更新连亏/当日盈亏计数，触线则熔断
         _risk_on_close(tr)
     except Exception as _e:
@@ -1741,8 +1950,36 @@ def _stat_close(tr):
     except Exception as _e:
         log("   ⚠️ 写统计表异常（不影响交易）：%s" % str(_e)[:130])
 
+# ---------------- 台账：来源标签 / 未成交记录 ----------------
+def _src_label(group):
+    """群名 → 台账「来源」单选值。"""
+    g = str(group or "")
+    low = g.lower()
+    if low in ("", "none", "手工"):
+        return "手工"
+    if "ltt" in low:
+        return "ltt公会"
+    if "ua" in low:
+        return "UA群"
+    return "其它"
+
+
+def _record_unfilled(coin, group, dirc, signal_ts=None, text="", reason=""):
+    """未成交/放弃的信号也入台账（用户 2026-12-02 要求）。只写表，绝不发任何交易单。"""
+    if not _STATS_OK:
+        return False
+    try:
+        return trade_stats.push_unfilled(coin, _src_label(group), dirc,
+                                         signal_ts=signal_ts, text=text, reason=reason, log=log)
+    except Exception as e:
+        log("   ⚠️ 写未成交记录失败（不影响交易）：%s" % str(e)[:100])
+        return False
+
+
 # ---------------- 行情 ----------------
 _ex = None
+
+
 def price_of(coin):
     global _ex
     try:
@@ -4934,6 +5171,11 @@ def finalize_pending(open_pos):
                     notify("【信号·放弃】%s 追单不利 **%.2f%% > 3%%** → 按规则**不开仓**\n"
                            "（博主价 %.8g ｜ 现价 %.8g）" % (coin, _adv * 100, signal_entry, mkt))
                     log("   ⛔ 追单不利 %.2f%% >3%% → 放弃 %s" % (_adv * 100, coin))
+                    # 🆕 2026-12-02：没成交/放弃也要入台账（用户要求）
+                    _record_unfilled(coin, p.get("group"), dirc0,
+                                     signal_ts=p.get("first_ts"),
+                                     text=(p["texts"][0] if p.get("texts") else ""),
+                                     reason="追单不利 %.2f%% > 3%%，按规则不开" % (_adv * 100))
                     PENDING.pop(coin, None)
                     continue
                 _limit_px = (signal_entry * (1 + _adv / 2.0)) if dirc0 == "LONG" \
@@ -5294,7 +5536,7 @@ def finalize_pending(open_pos):
               "order": 0.0, "push": 0.0, "wait": age, "messages": len(p["texts"])}
         t_order = time.time()
         tr = {"coin": coin, "dir": dirc, "entry": entry, "signal_entry": signal_entry, "add": p["add"],
-              "sl": p["stop"], "sl_provisional": bool(p.get("stop_provisional")),
+              "sl": p["stop"], "sl_initial": p["stop"], "sl_provisional": bool(p.get("stop_provisional")),
               "tps": tps, "tp_fallback": tp_fallback,
               "tp_part": (R_FALLBACK_PART if tp_fallback else None),
               "entry_src": esrc, "stop_src": p.get("stop_src"),
@@ -5359,6 +5601,9 @@ def finalize_pending(open_pos):
                                  "tps": _rplan.get("tps") or [], "stop": p["stop"],
                                  "legs": _rplan.get("entry_legs") or [],
                                  "assumed_entry": entry,
+                                 # 🆕 2026-12-02：未成交时要写台账，得带上来源/信号时间/原文
+                                 "group": p.get("group"), "signal_ts": p.get("first_ts"),
+                                 "text": (p["texts"][0] if p.get("texts") else ""),
                                  "deadline": int(p.get("first_ts") or time.time()) + FILL_TIMEOUT}
             tr["pending_fill"] = True
             log("   ↳ [实盘] 限价单已挂出，等待成交（%d 分钟内未成交会自动撤单并通知）"
@@ -7100,6 +7345,14 @@ def main():
         refresh_symbols_live()
     except Exception as _e:
         log("   ⚠️ 刷新合约清单异常（沿用快照）：%s" % str(_e)[:100])
+    # 🆕 2026-12-02：台账配置自检（结单写表用）。启动就打印，免得"写了半天不知道有没有配上"
+    try:
+        _bt = trade_stats._cfg()[0] if _STATS_OK else {}
+        _tid = str((_bt or {}).get("table_id") or "").strip()
+        log("   📒 实盘台账：%s" % (("已就绪（表 %s…）" % _tid[:10]) if _tid
+                                   else "❌ 未配置表 ID → 结单不会写表"))
+    except Exception as _e:
+        log("   ⚠️ 台账配置检查失败：%s" % str(_e)[:100])
 
     # ===== 🆕 启动前必备项检查：缺了就**大声失败** =====
     # 为什么必须有：一次真实故障的病根不是“文件还是环境变量”，
@@ -7508,6 +7761,34 @@ def main():
                             % (time.time() - _relaunch_ts[0], RELAUNCH_MIN_GAP))
             _dead_groups.clear()
             missed_sig = []          # 本轮被闸门拦下的消息（只通报，不下单）
+            # 🆕 2026-12-02（用户要求每群 1 秒）：并发预取。
+            #   3 个群串行取一次 ≈1.1s + 其它开销 → 每轮 1.8s，永远做不到"1 秒"；
+            #   并发后 ≈0.35s。预取失败自动退回下面的串行路径，不影响任何交易逻辑。
+            _pref = {}
+            if _use_api and _poll_window_open() and _WIN_OPEN[0]:
+                _now0 = time.time()
+                _due = [g for g in GROUPS
+                        if API_CHAT_IDS.get(g) and _now0 - API_LAST.get(g, 0) >= _poll_interval(g)]
+                if len(_due) > 1:
+                    try:
+                        from concurrent.futures import ThreadPoolExecutor
+                        with ThreadPoolExecutor(max_workers=min(4, len(_due))) as _ex:
+                            _fu = {g: _ex.submit(fapi.fetch_new, API_CHAT_IDS[g],
+                                                 API_CURSOR.get(g, 0), IMGDIR,
+                                                 max_msgs=60, skip_ids=SEEN)
+                                   for g in _due}
+                            for g, _f in _fu.items():
+                                try:
+                                    _pref[g] = _f.result(timeout=20)
+                                except Exception as _e:
+                                    # ⚠️ 预取失败**不能**当成"取消息失败"（那会误报 + 漏消息）：
+                                    #    丢掉这一项 → 下面自动退回串行路径再取一次。
+                                    log("   ⚠️ %s 预取失败（退回串行）：%s" % (g, str(_e)[:80]))
+                        for g in _pref:
+                            API_LAST[g] = time.time()
+                    except Exception as _e:
+                        log("   ⚠️ 并发预取异常（本轮退回串行）：%s" % str(_e)[:100])
+                        _pref = {}
             for g in GROUPS:
                 page = pages.get(g)
                 if g not in to_scan and not _use_api:
@@ -7561,22 +7842,34 @@ def main():
                             continue
                         if not _WIN_OPEN[0]:
                             _WIN_OPEN[0] = True
-                            _now_ms = int(time.time() * 1000)
-                            API_CURSOR[g] = max(API_CURSOR.get(g, 0), _now_ms - 10 * 60 * 1000)
-                            log("   ▶ 进入监控时段：跳过非监控时段的积压消息（游标前移到 10 分钟前）")
-                        if time.time() - API_LAST.get(g, 0) < _poll_interval(g):
-                            continue
-                        API_LAST[g] = time.time()
-                        _cid = API_CHAT_IDS.get(g)
-                        if not _cid:
-                            _cid = fapi.resolve_chat_ids([g]).get(g)
-                            if _cid:
-                                API_CHAT_IDS[g] = _cid
-                        if not _cid:
-                            if safety % 200 == 1:
-                                log("[%s] ⚠️ 在飞书 API 里找不到这个群（名字要完全一致）" % g)
-                            continue
-                        rows, _err = fapi.fetch_new(_cid, API_CURSOR.get(g, 0), IMGDIR, skip_ids=SEEN)
+                            # 🆕 2026-12-02（用户要求改全天候监控）：窗口覆盖 00:00-24:00 时
+                            #   **绝不能**再把游标前移 10 分钟 —— 那等于每次重启固定吞掉 10 分钟信号。
+                            #   停机期间堆积的消息交给「回补闸门」按时效判定（超时效只通报不下单）。
+                            if _poll_window_all_day():
+                                log("   ▶ 进入监控时段（全天候 00:00-24:00）：不清游标，"
+                                    "停机积压由回补闸门按时效处理")
+                            else:
+                                _now_ms = int(time.time() * 1000)
+                                API_CURSOR[g] = max(API_CURSOR.get(g, 0), _now_ms - 10 * 60 * 1000)
+                                log("   ▶ 进入监控时段：跳过非监控时段的积压消息（游标前移到 10 分钟前）")
+                        _pf = _pref.pop(g, None)
+                        if _pf is None:
+                            if time.time() - API_LAST.get(g, 0) < _poll_interval(g):
+                                continue
+                            API_LAST[g] = time.time()
+                            _cid = API_CHAT_IDS.get(g)
+                            if not _cid:
+                                _cid = fapi.resolve_chat_ids([g]).get(g)
+                                if _cid:
+                                    API_CHAT_IDS[g] = _cid
+                            if not _cid:
+                                if safety % 200 == 1:
+                                    log("[%s] ⚠️ 在飞书 API 里找不到这个群（名字要完全一致）" % g)
+                                continue
+                            rows, _err = fapi.fetch_new(_cid, API_CURSOR.get(g, 0), IMGDIR, skip_ids=SEEN)
+                        else:
+                            # 本轮已并发预取（API_LAST 在预取时已更新，这里不再判间隔）
+                            rows, _err = _pf
                         if _err:
                             API_FAILS[0] += 1
                             log("[%s] ⚠️ API 取消息失败（连续第 %d 次）：%s" % (g, API_FAILS[0], _err))

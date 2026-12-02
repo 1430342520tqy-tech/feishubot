@@ -47,38 +47,47 @@ def _cfg():
 
 
 # 字段定义：名称 -> (Bitable 类型, property)  —— 顺序即表里的从左到右顺序
-# 用户 2026-09-13 要求：
-#   · 开单/结单时间精确到秒（日期字段不一定能显示秒 + 数字列位数整列统一 → 时间/价格用文本，显示绝对精确）
-#   · 删掉 持仓小时 / 名义U / 结单方式 / 备注
-#   · 杠杆改叫「杠杆倍数」，不带小数点
-#   · 所有「xx率」带 % 且不要小数
-#   · 价格要能直出原值（如 0.8521），不能被截成 0.9
+# 🆕 2026-12-02 用户定稿（v2 实盘订单台账）：
+#   · 删除：持仓时长 / 名义U / 数量 / 毛盈亏U / 手续费+资金费U / 信号消息ID / 记录状态
+#   · 盈亏口径：**和交易所一致**（income 的 REALIZED_PNL+COMMISSION+FUNDING_FEE 合计）
+#   · 结单方式要写清「T几之后止损」
+#   · 没成交的信号（限价 4h 未成交 / 价差 >3% 放弃）也要写进来，平仓方式=未成交·放弃
+#   · 手工仓要记录（归属=手工仓，数据来源=交易所对账补录）
 MONEY = {"formatter": "0.00"}
 INTFMT = {"formatter": "0"}
 
+
+def _opt(*names):
+    return {"options": [{"name": n} for n in names]}
+
+
 FIELDS = [
-    # ⚠️ 第 1 列在飞书多维表格里是【主列】，建表时就得定好、之后不能删、不能换位置
-    #    → 用户 2026-09-14 要求把「来源群」放第一列，因此本表是按此顺序新建的
-    ("来源群", 1, None),
+    # ⚠️ 第 1 列在多维表格里是【主列】，建表时就要定好、之后不能删不能换位置
+    ("订单编号", 1, None),
+    ("归属", 3, _opt("跟单仓", "手工仓")),
+    ("来源", 3, _opt("ltt公会", "UA群", "手工", "其它")),
     ("币种", 1, None),
-    ("方向", 1, None),
-    ("开单时间", 1, None),
-    ("结单时间", 1, None),
-    ("持仓时长", 1, None),
+    ("方向", 3, _opt("做多", "做空")),
+    ("开仓时间", 1, None),
+    ("平仓时间", 1, None),
     ("保证金U", 2, MONEY),
-    ("杠杆倍数", 2, INTFMT),
-    ("入场价", 1, None),
-    ("止损价", 1, None),
-    ("止损点数%", 1, None),
-    ("止盈1", 1, None),
-    ("止盈2", 1, None),
-    ("止盈3", 1, None),
-    ("平仓价", 1, None),
-    ("毛盈亏U", 2, MONEY),
-    ("手续费U", 2, MONEY),
+    ("杠杆", 2, INTFMT),
+    ("开仓均价", 1, None),
+    ("首次止损价", 1, None),
+    ("止损来源", 3, _opt("博主价", "5%临止损", "成本损", "手工设定", "未知")),
+    ("TP1", 1, None),
+    ("TP2", 1, None),
+    ("TP3", 1, None),
+    ("平仓均价", 1, None),
+    ("平仓方式", 3, _opt("全TP", "止盈平仓", "TP1后止损", "TP2后止损", "未到TP止损",
+                         "保本止损", "手动平仓", "博主指令平仓", "交易所已平仓", "未成交·放弃", "其它")),
     ("净盈亏U", 2, MONEY),
     ("净收益率%", 1, None),
-    ("记录类型", 1, None),
+    ("盈亏比R", 1, None),
+    ("信号时间", 1, None),
+    ("信号原文", 1, None),
+    ("数据来源", 3, _opt("机器人自动", "手工补录", "交易所对账补录")),
+    ("备注", 1, None),
 ]
 
 
@@ -215,51 +224,153 @@ def open_ts(tr):
         return None
 
 
+def _stop_src_label(src):
+    s = str(src or "")
+    if ("消息" in s) or ("卡片" in s) or ("博主" in s):
+        return "博主价"
+    if ("5%" in s) or ("临止损" in s) or ("临时" in s):
+        return "5%临止损"
+    if ("成本" in s) or ("保本" in s):
+        return "成本损"
+    if "手工" in s:
+        return "手工设定"
+    return "未知"
+
+
+def _src_of(tr):
+    g = str(tr.get("group") or "")
+    low = g.lower()
+    # ⚠️ 只有「明确标记 owner=manual」或来源写"手工"才算手工仓。
+    #    历史记录里有 group 为空的机器人单 —— 那是"来源未知"，不能算成你的手工仓（会让复盘口径错）。
+    if str(tr.get("owner") or "") == "manual" or low == "手工":
+        return "手工"
+    if not g or low in ("none", "null"):
+        return "其它"
+    if "ltt" in low:
+        return "ltt公会"
+    if "ua" in low:
+        return "UA群"
+    return "其它"
+
+
+def _close_kind(tr):
+    """结单方式 —— 用户 2026-12-02 要求：明确写「T几之后止损」。"""
+    why = str(tr.get("exit_why") or "")
+    filled = tr.get("filled") or []
+    n = len(filled) if isinstance(filled, (list, tuple)) else 0
+    if tr.get("unfilled"):
+        return "未成交·放弃"
+    if "全部止盈" in why:
+        return "全TP"
+    if why.startswith("止盈"):
+        return "止盈平仓"
+    if "博主" in why:
+        return "博主指令平仓"
+    if "手动" in why:
+        return "手动平仓"
+    if "保本" in why:
+        return "保本止损"
+    if "止损" in why:
+        if n >= 2:
+            return "TP2后止损"
+        if n == 1:
+            return "TP1后止损"
+        return "未到TP止损"
+    if "交易所已平仓" in why:
+        return "交易所已平仓"
+    return "其它"
+
+
+def _order_no(tr):
+    if tr.get("order_no"):
+        return str(tr["order_no"])
+    try:
+        t = int(tr.get("t_close_ts") or time.time())
+        d = datetime.datetime.fromtimestamp(t, CST).strftime("%Y%m%d")
+        hm = datetime.datetime.fromtimestamp(t, CST).strftime("%H%M%S")
+    except Exception:
+        d, hm = "00000000", "000000"
+    return "%s-%s-%s" % (d, str(tr.get("coin") or "?").upper(), hm)
+
+
 def build_row(tr, margin=None):
-    """把一笔已结单的记录变成多维表格的一行（整单一一行）"""
+    """把一笔已结单的记录变成多维表格的一行（整单一一行）。"""
     margin = float(margin or tr.get("margin") or DEFAULT_MARGIN)
     lev = int(tr.get("lev") or 3)
-    notional = float(tr.get("notional") or margin * lev)
     entry = tr.get("entry") or 0.0
-    t_open = open_ts(tr)
-    t_close = tr.get("t_close_ts") or int(time.time())
-    try:
-        hold = int(t_close) - int(t_open) if t_open else 0
-    except Exception:
-        hold = 0
     gross = float(tr.get("realized") or 0.0)
     fee = float(tr.get("fee") or 0.0)
-    net = gross - fee
-    tps = list(tr.get("tps") or [])[:3]
-    sl = tr.get("sl")
-    sl_pts = None
+    # 🆕 盈亏以**交易所**为准：x_net 由调用方用 income（含手续费/资金费）算好；
+    #    没有 x_net 才退回本地估算（gross - fee），并在备注里标明。
+    if isinstance(tr.get("x_net"), (int, float)):
+        net = float(tr["x_net"])
+    else:
+        net = gross - fee
+    sl = tr.get("sl_initial") if tr.get("sl_initial") else tr.get("sl")
+    risk = None
     if sl and entry:
-        sl_pts = round(abs(float(sl) - float(entry)) / float(entry) * 100, 4)
+        try:
+            risk = abs(float(sl) - float(entry)) / float(entry) * (margin * lev)
+        except Exception:
+            risk = None
+    tps = list(tr.get("tps") or [])[:3]
+    _src_label = tr.get("stop_src_label") or _stop_src_label(tr.get("stop_src"))
+    if _src_label == "未知" and str(tr.get("owner") or "") == "manual":
+        _src_label = "手工设定"      # 手工仓的止损是你自己在交易所设的
     row = {
-        "币种": str(tr.get("coin") or ""),
-        "方向": ("做多" if str(tr.get("dir")).upper() == "LONG" else "做空"),
-        # 时间用文本 -> 保证精确到秒、显示无误差（用户明确要求）
-        "开单时间": _time_text(t_open),
-        "结单时间": _time_text(t_close),
-        "持仓时长": _hold_text(hold),
+        "订单编号": _order_no(tr),
+        "归属": "手工仓" if str(tr.get("owner") or "") == "manual" else "跟单仓",
+        "来源": _src_of(tr),
+        "币种": str(tr.get("coin") or "").upper(),
+        "方向": "做多" if str(tr.get("dir")).upper() == "LONG" else "做空",
+        # 时间/价格用文本 → 精确到秒、小数点不被列宽截断（用户 2026-09-13 定的规矩）
+        "开仓时间": _time_text(open_ts(tr)),
+        "平仓时间": _time_text(tr.get("t_close_ts")),
         "保证金U": round(margin, 2),
-        "杠杆倍数": lev,
-        # 价格用文本 -> 0.8521 就显示 0.8521，不会被列的显示位数截成 0.9
-        "入场价": _price_text(entry) if entry else None,
-        "止损价": _price_text(sl) if sl else None,
-        "止损点数%": _pct_text(sl_pts) if sl_pts is not None else None,
-        "平仓价": _price_text(tr["exit"]) if isinstance(tr.get("exit"), (int, float)) else None,
-        "毛盈亏U": round(gross, 2),
-        "手续费U": round(-fee, 2),
+        "杠杆": lev,
+        "开仓均价": _price_text(entry) if entry else None,
+        "首次止损价": _price_text(sl) if sl else None,
+        "止损来源": _src_label,
+        "平仓均价": _price_text(tr["exit"]) if isinstance(tr.get("exit"), (int, float)) else None,
+        "平仓方式": _close_kind(tr),
         "净盈亏U": round(net, 2),
-        # 收益率带 % 且不要小数（用户要求）
         "净收益率%": _pct_text(net / margin * 100) if margin else None,
-        "来源群": str(tr.get("group") or ""),
-        "记录类型": ("实盘" if str(tr.get("real_layer")) == "实盘" else "纸面"),
+        "盈亏比R": ("%.2f" % (net / risk)) if risk else None,
+        "信号时间": _time_text(tr.get("signal_ts")),
+        "信号原文": (str(tr.get("text") or "")[:200] or None),
+        "数据来源": "交易所对账补录" if str(tr.get("owner") or "") == "manual" else "机器人自动",
+        "备注": tr.get("note"),
     }
     for i in range(3):
-        row["止盈%d" % (i + 1)] = (_price_text(tps[i])
-                                   if i < len(tps) and isinstance(tps[i], (int, float)) else None)
+        row["TP%d" % (i + 1)] = (_price_text(tps[i])
+                                 if i < len(tps) and isinstance(tps[i], (int, float)) else None)
+    return {k: v for k, v in row.items() if v is not None}
+
+
+def build_unfilled_row(coin, src, dirc, signal_ts=None, text="", reason="", when_ts=None,
+                       owner=None, note=None):
+    """未成交的信号（限价 4h 未成交 / 价差 >3% 放弃 等）也记一行。
+
+    用户 2026-12-02：「没成交的也要写进去」。这类行没有仓位，所以保证金/价格留空、
+    净盈亏记 0（不能记 None，否则统计平均值会被拉空）。
+    """
+    ts = int(when_ts or time.time())
+    d = datetime.datetime.fromtimestamp(ts, CST).strftime("%Y%m%d")
+    hm = datetime.datetime.fromtimestamp(ts, CST).strftime("%H%M%S")
+    row = {
+        "订单编号": "%s-%s-%s" % (d, str(coin or "?").upper(), hm),
+        "归属": "手工仓" if str(owner or "") == "manual" else "跟单仓",
+        "来源": src or "其它",
+        "币种": str(coin or "").upper(),
+        "方向": "做多" if str(dirc or "LONG").upper() == "LONG" else "做空",
+        "平仓方式": "未成交·放弃",
+        "净盈亏U": 0.0,
+        "净收益率%": "0%",
+        "信号时间": _time_text(signal_ts),
+        "信号原文": (str(text or "")[:200] or None),
+        "数据来源": "机器人自动",
+        "备注": ("未成交原因：" + str(reason)) if reason else (note or None),
+    }
     return {k: v for k, v in row.items() if v is not None}
 
 
@@ -276,9 +387,27 @@ def push_close(tr, log=print):
     if err:
         log("[统计] ❌ 写多维表格失败：%s" % err)
         return False
-    log("[统计] ✅ 已写入多维表格：%s %s 净%+.2fU（%s）持仓%s"
+    log("[统计] ✅ 已写入台账：%s %s 净%+.2fU（%s）结单方式=%s"
         % (row.get("币种"), row.get("方向"), row.get("净盈亏U") or 0,
-           row.get("净收益率%") or "-", row.get("持仓时长")))
+           row.get("净收益率%") or "-", row.get("平仓方式")))
+    return True
+
+
+def push_unfilled(coin, src, dirc, signal_ts=None, text="", reason="", when_ts=None, log=print):
+    """未成交/放弃的信号也写一行（结单后统一入表，避免污染盈亏统计）。"""
+    bt, _ = _cfg()
+    app_token, table_id = (bt.get("app_token") or "").strip(), (bt.get("table_id") or "").strip()
+    if not app_token or not table_id:
+        log("[统计] 未配置多维表格 → 未成交信号不写表")
+        return False
+    row = build_unfilled_row(coin, src, dirc, signal_ts=signal_ts, text=text,
+                             reason=reason, when_ts=when_ts)
+    d, err = _api("POST", "/bitable/v1/apps/%s/tables/%s/records" % (app_token, table_id),
+                  {"fields": row})
+    if err:
+        log("[统计] ❌ 写未成交记录失败：%s" % err)
+        return False
+    log("[统计] ✅ 已写入未成交记录：%s %s（%s）" % (coin, dirc, reason))
     return True
 
 
