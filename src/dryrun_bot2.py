@@ -50,6 +50,8 @@ PROV_STOP_PCT = [5.0]          # "先开仓后补止損"时，按博主开仓价
 LIVE_AUTO = [False]            # 🆕 实盘是否免人工确认（用户 2026-11-12 决定：是）
 LIVE_MAX_STOP_PCT = 8.0        # 🆕 单笔止损空间上限（%）；0=不限。全仓强平线另算（账户权益≤维持保证金）
 RISK_PER_TRADE = [50.0]        # 🆕 固定风险模式：每笔到止损最多亏 50U → 名义 = 50 / 止损%
+# 🆕 2026-12-03（用户要求）：UA（NA）群按模板建仓的**固定亏损额度**（到止损最多亏这么多）
+UA_RISK_USD = [30.0]
 
 # 路径只有一个来源：`config.base()`（读环境变量 SIGNAL_BOT_BASE，默认生产路径）。
 BASE = config.base()
@@ -3246,6 +3248,22 @@ def _alert_prefixed_skip(coin, group, text=""):
     return True
 
 
+def ua_plan_margin(ref, stop):
+    """UA 模板仓位：按固定亏损额度（UA_RISK_USD，默认 30U）反推。
+
+    名义 = 风险 / 止损距离%；保证金 = 名义 / 杠杆。返回 (保证金, 名义)。"""
+    try:
+        ref = float(ref)
+        stop = float(stop)
+        sp = abs(stop - ref) / ref
+        if sp <= 0:
+            return None, None
+        notional = float(UA_RISK_USD[0]) / sp
+        return round(max(5.0, notional / float(LEV)), 2), notional
+    except Exception:
+        return None, None
+
+
 def resolve_coin(raw):
     """返回 (base, 是否在币安 USDT-M 清单里)"""
     c, ok, _k = resolve_coin_ex(raw)
@@ -3429,8 +3447,17 @@ def _ua_parse(txt):
             return None
         tps = sorted({_num(v) for _, v in re.findall(r"TP(\d):\s*\$?\s*([\d,]+(?:\.\d+)?)", t)})
         _uc, _uok, _um = resolve_coin_ex(UA_ALIAS.get(coin, coin))
+        # ⚠️ 加仓点必须按【出现顺序】取第二笔，不能排序：做空的 Entry2 可能比 Entry1 更高
+        _lv = []
+        for _v in re.findall(r"Entry\s*\d:\s*\$?\s*([\d,]+(?:\.\d+)?)", t):
+            _x = _num(_v)
+            if _x not in _lv:
+                _lv.append(_x)
+        # 卡片里有没有 Take Profits → T1（有止盈档）/ T1b（只有入场+止损+加仓）
+        _tpl = "T1" if tps else "T1b"
         return {"kind": "open", "coin": _uc or coin, "dir": d, "_mult": (_um if _uok else 1),
-                "entry": _num(em.group(1)), "stop": _num(sm.group(1)), "tps": tps[:3]}
+                "entry": _num(em.group(1)), "stop": _num(sm.group(1)), "tps": tps[:3],
+                "add": (_lv[1] if len(_lv) >= 2 else None), "tpl": _tpl}
     low = t.lower()
     if ("stops be" in low or "sl moved to breakeven" in low or "move stops be" in low
             or "moving stops be" in low or "stops be on" in low):
@@ -3453,7 +3480,9 @@ def _ua_parse(txt):
         return {"kind": "open", "coin": _uc or coin, "dir": d,
                 "_mult": (_um if _uok else 1), "entry": entry,
                 "entry_is_cmp": entry is None, "stop": stop, "tps": [],
-                "add": dca, "src": "UA文本"}
+                "add": dca, "src": "UA文本",
+                # T2c=给了价（计划入场，用户要求直接过滤）；T2=有加仓点；T2b=只有止损
+                "tpl": ("T2c" if entry else ("T2" if dca else "T2b"))}
     return None
 
 
@@ -3754,6 +3783,8 @@ def merge_pending(coin, group, info=None, chart=None, imgs=None, t_sig=0, txt=""
         #    0.12 声称"已修 CMP 取当前市价"其实没生效（实测 21:57 UNI 日志用的是图上标签 6.505）。
         if info.get("entry_is_cmp"):
             p["entry_is_cmp"] = True
+        if info.get("ua_tpl"):
+            p["ua_tpl"] = info["ua_tpl"]
         if info.get("tp_on_chart"):
             p["tp_on_chart"] = True
         e = info.get("entry")
@@ -5250,6 +5281,25 @@ def finalize_pending(open_pos):
             notify("【信号·待确认】%s\n拿不到币安实时价，无法开仓\n原文：%s"
                    % (coin, (p["texts"][0][:180] if p["texts"] else "")))
             PENDING.pop(coin, None); continue
+        # ===== 🆕 2026-12-03（用户按模板定的 UA 规则）=====
+        # T1/T1b/T2/T2b 一律按「固定亏损额度（ua_risk_usd，默认 30U）」反推仓位：
+        #   名义 = 30 / 止损%   保证金 = 名义 / 杠杆
+        # T1b/T2 有加仓点 → 拆两笔（入场一半 + 加仓一半）；T2b 单笔市价；T1 用卡片止盈档
+        if p.get("ua_tpl") in ("T1", "T1b", "T2", "T2b") and isinstance(p.get("stop"), (int, float)):
+            _ref = p.get("entry") if isinstance(p.get("entry"), (int, float)) and p.get("entry") else mkt
+            _mg, _ntl = ua_plan_margin(_ref, p.get("stop"))
+            if _mg:
+                p["_ua_margin"] = _mg
+                log("   ↳ [UA模板 %s] 止损 %.2f%% → 名义 %.0fU · 保证金 %.0fU（到止损风险 %.0fU）"
+                    % (p.get("ua_tpl"), abs(float(p["stop"]) - float(_ref)) / float(_ref) * 100,
+                       _ntl, _mg, UA_RISK_USD[0]))
+                _add = p.get("add")
+                if p.get("ua_tpl") in ("T1b", "T2") and isinstance(_add, (int, float)) and _add > 0:
+                    # ⚠️ 两笔入场（入场一半 + 加仓一半）真实层目前只支持单笔，先把加仓点记下来，
+                    #    本单仍按单笔（用第一档价）执行；两笔执行需改造下单层，单独上线。
+                    p["_ua_split_todo"] = [float(_ref), float(_add)]
+                    log("   ↳ [UA模板 %s] 本应拆两笔：%.8g 一半 + 加仓 %.8g 一半（两步执行待上线，本次单笔）"
+                        % (p.get("ua_tpl"), float(_ref), float(_add)))
         # ===== 入场计划 =====
         # ① 分批建仓（用户规则4，适用所有博主）：给了 N 个点位 → N 笔限价，保证金等分
         # ② 黄金mansoor 专属规则（用户规则1）：市价对我们更有利则市价进，否则按博主价挂限价
@@ -5322,6 +5372,11 @@ def finalize_pending(open_pos):
             elif signal_entry:
                 entry_note = ("现价 %.8g 比博主价 %.8g 更有利（相差 %.2f%% >0.5%%）→ 直接市价"
                               % (mkt, signal_entry, abs(diff) * 100))
+        # 🆕 UA 模板：把上面按固定 90U 算的入场单保证金，改成按 30U 风险算出来的（拆两笔则均分）
+        if p.get("_ua_margin"):
+            _tot = float(p["_ua_margin"])
+            for _o in entry_orders:
+                _o["margin"] = round(_tot / max(1, len(entry_orders)), 2)
         # ===== 止损推导（用户规则2/5，适用所有博主）=====
         # 没给止损时：① 有百分比止损 → 按开仓价折算；② 否则有止盈 → 止损 = 第一止盈距离的一半（保证 2:1）
         _d0 = 1 if dirc0 == "LONG" else -1
@@ -5684,7 +5739,14 @@ def finalize_pending(open_pos):
         # 🆕 2026-11-22（用户要求）：固定风险模式 —— 每笔到止损最多亏 risk_per_trade（默认 50U），
         #   名义 = 风险 / 止损%；保证金 = 名义 / 杠杆。固定金额模式保持不变（代码保留）。
         _margin, _lev, _notional = MARGIN, LEV, NOTIONAL
-        if SIZING_MODE[0] == "risk" and isinstance(entry, (int, float)) and p.get("stop"):
+        if p.get("_ua_margin"):
+            # 🆕 UA 模板：仓位已按 30U 固定风险算好，直接用它（不再走固定 90U / 全局风险模式）
+            _margin = float(p["_ua_margin"])
+            _lev = float(LEV)
+            _notional = _margin * _lev
+            log("   ↳ [UA模板] 固定亏损额度建仓：保证金 %.0fU ｜ 名义 %.0fU ｜ 模板 %s"
+                % (_margin, _notional, p.get("ua_tpl")))
+        elif SIZING_MODE[0] == "risk" and isinstance(entry, (int, float)) and p.get("stop"):
             _sp_r = abs(float(entry) - float(p["stop"])) / float(entry) if entry else 0
             if _sp_r > 0:
                 _notional = float(RISK_PER_TRADE[0]) / _sp_r
@@ -6101,6 +6163,8 @@ def load_runtime():
                 SIZING_MODE[0] = cfg["sizing_mode"]
             if cfg.get("risk_per_trade") is not None:
                 RISK_PER_TRADE[0] = float(cfg["risk_per_trade"])
+            if cfg.get("ua_risk_usd") is not None:
+                UA_RISK_USD[0] = float(cfg["ua_risk_usd"])
             if cfg.get("fixed_margin"):
                 FIXED_MARGIN[0] = float(cfg["fixed_margin"])
             if cfg.get("fixed_leverage"):
@@ -8295,12 +8359,18 @@ def main():
                                        % (_ua.get("coin"), (txt or "")[:160]))
                                 log("   ℹ️ [UA] 现货信号 → 不跟单（已提醒）：%s" % _ua.get("coin"))
                                 continue
+                            if _ua.get("tpl") == "T2c":
+                                # 🆕 2026-12-03（用户要求）：T2c「计划入场（给了价）」直接过滤，不跟
+                                log("   ⏭ [UA] T2c 计划入场（给了价）→ 按要求直接过滤、不开仓：%s %s"
+                                    % (_ua.get("coin"), (txt or "")[:80].replace("\n", " ")))
+                                continue
                             if _ua.get("kind") == "open":
                                 merge_pending(_ua["coin"], g, info={"entry": _ua["entry"],
                                                                      "stop": _ua["stop"],
                                                                      "targets": _ua["tps"],
                                                                      "dir": _ua["dir"],
                                                                      "add_price": _ua.get("add"),
+                                                                     "ua_tpl": _ua.get("tpl"),
                                                                      "entry_is_cmp": bool(_ua.get("entry_is_cmp")),
                                                                      "_mult": _ua.get("_mult", 1),
                                                                      "entry_src": _ua.get("src") or "UA卡片"},
