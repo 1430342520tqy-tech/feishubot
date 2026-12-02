@@ -52,6 +52,8 @@ LIVE_MAX_STOP_PCT = 8.0        # 🆕 单笔止损空间上限（%）；0=不限
 RISK_PER_TRADE = [50.0]        # 🆕 固定风险模式：每笔到止损最多亏 50U → 名义 = 50 / 止损%
 # 🆕 2026-12-03（用户要求）：UA（NA）群按模板建仓的**固定亏损额度**（到止损最多亏这么多）
 UA_RISK_USD = [30.0]
+# 🆕 2026-12-03（用户要求）：单笔保证金上限 —— 止损很窄时反推出来的仓位会过大，超过就按上限降仓
+UA_MAX_MARGIN = [500.0]
 
 # 路径只有一个来源：`config.base()`（读环境变量 SIGNAL_BOT_BASE，默认生产路径）。
 BASE = config.base()
@@ -3259,7 +3261,13 @@ def ua_plan_margin(ref, stop):
         if sp <= 0:
             return None, None
         notional = float(UA_RISK_USD[0]) / sp
-        return round(max(5.0, notional / float(LEV)), 2), notional
+        margin = notional / float(LEV)
+        # 🆕 保证金上限：止损极窄时反推的仓位会过大（BTC 0.4% → 800U+），超过上限就降仓
+        _cap = float(UA_MAX_MARGIN[0] or 0)
+        if _cap > 0 and margin > _cap:
+            margin = _cap
+            notional = margin * float(LEV)
+        return round(max(5.0, margin), 2), round(notional, 2)
     except Exception:
         return None, None
 
@@ -5293,13 +5301,7 @@ def finalize_pending(open_pos):
                 log("   ↳ [UA模板 %s] 止损 %.2f%% → 名义 %.0fU · 保证金 %.0fU（到止损风险 %.0fU）"
                     % (p.get("ua_tpl"), abs(float(p["stop"]) - float(_ref)) / float(_ref) * 100,
                        _ntl, _mg, UA_RISK_USD[0]))
-                _add = p.get("add")
-                if p.get("ua_tpl") in ("T1b", "T2") and isinstance(_add, (int, float)) and _add > 0:
-                    # ⚠️ 两笔入场（入场一半 + 加仓一半）真实层目前只支持单笔，先把加仓点记下来，
-                    #    本单仍按单笔（用第一档价）执行；两笔执行需改造下单层，单独上线。
-                    p["_ua_split_todo"] = [float(_ref), float(_add)]
-                    log("   ↳ [UA模板 %s] 本应拆两笔：%.8g 一半 + 加仓 %.8g 一半（两步执行待上线，本次单笔）"
-                        % (p.get("ua_tpl"), float(_ref), float(_add)))
+                # 用户 2026-12-03 决定：拆两笔不做，T1b/T2 一律按第一档价单笔执行（加仓点只记录）
         # ===== 入场计划 =====
         # ① 分批建仓（用户规则4，适用所有博主）：给了 N 个点位 → N 笔限价，保证金等分
         # ② 黄金mansoor 专属规则（用户规则1）：市价对我们更有利则市价进，否则按博主价挂限价
@@ -6165,6 +6167,8 @@ def load_runtime():
                 RISK_PER_TRADE[0] = float(cfg["risk_per_trade"])
             if cfg.get("ua_risk_usd") is not None:
                 UA_RISK_USD[0] = float(cfg["ua_risk_usd"])
+            if cfg.get("ua_max_margin") is not None:
+                UA_MAX_MARGIN[0] = float(cfg["ua_max_margin"])
             if cfg.get("fixed_margin"):
                 FIXED_MARGIN[0] = float(cfg["fixed_margin"])
             if cfg.get("fixed_leverage"):
