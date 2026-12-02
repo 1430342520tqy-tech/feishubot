@@ -412,8 +412,10 @@ def register_orphans_once(real=None):
         except Exception as e:
             log("   [手工仓] 周期扫描读真实持仓失败（当未知处理，不推断）：%s" % str(e)[:100])
             return []
-    if not real:
+    if real is None:
         return []
+    # ⚠️ 空 dict（读到"确实没有持仓"）**不能**提前返回：否则手工仓平掉后
+    #   永远走不到"解除护栏/补录台账"这一步（用户要求 2）。
     try:
         _paper = {str(c).upper() for c in open_pos_ref}
         _pend = {str(c).upper() for c in PENDING}
@@ -468,9 +470,10 @@ def register_orphans_once(real=None):
                        .strftime("%m-%d %H:%M:%S")))
             except Exception as _e:
                 log("   [手工仓] 记录 %s 开仓快照失败（下轮再试）：%s" % (_c, str(_e)[:100]))
-    # 🆕 2026-12-02：平仓检测 —— 跟踪中的手工仓已无持仓 → 按流水补录台账
-    for _c in list(MANUAL_POS):
-        if _c in _seen:
+    # 🆕 2026-12-02（用户要求 2）：平仓检测 —— 已无持仓的手工仓要
+    #   ① 按流水补录台账；② **解除手工仓护栏**（否则这个币以后永远开不了，用户明确要求平掉后照常跟）
+    for _c in list(set(MANUAL_COINS) | set(MANUAL_POS)):
+        if _c in _seen or _c in _paper:
             continue
         try:
             _still = False
@@ -478,10 +481,17 @@ def register_orphans_once(real=None):
                 if abs(float(_x.get("positionAmt") or 0)) > 0:
                     _still = True
                     break
-            if not _still:
-                _finish_manual(_c)
         except Exception as _e:
             log("   [手工仓] %s 平仓检测异常（不动，下轮再试）：%s" % (_c, str(_e)[:100]))
+            continue
+        if _still:
+            continue
+        if _c in MANUAL_POS:
+            _finish_manual(_c)
+        if _c in MANUAL_COINS:
+            MANUAL_COINS.discard(_c)
+            STATE_DIRTY[0] = True
+            log("   [手工仓] %s 已无持仓 → **解除手工仓护栏**（以后这个币的信号照常跟单）" % _c)
     if _new:
         STATE_DIRTY[0] = True
         log("   [手工仓] 周期扫描新发现 %d 个孤儿仓 → 已自动登记为手工仓"
@@ -1493,6 +1503,10 @@ def real_plan_open(coin, dirc, entry, stop, tps, margin=None, entry_mode="市价
     🆕 2026-11-14：entry_mode 为「市价」→ 真实层走纯市价；否则按博主价挂限价（0.5% 规则）。
     """
     if not _BEXEC_OK:
+        return None
+    # 🆕 2026-12-02：倍数合约（1000PEPE 等）兜底拦截 —— 即使别的路径漏了，这里也绝不下单
+    if is_prefixed_coin(coin):
+        _alert_prefixed_skip(coin, "开仓路径", "")
         return None
     # ===== 手工仓 / 归属待确认：用户的仓（或还没确认是谁的仓），绝不动（优先级高于一切）=====
     if bexec.LIVE[0] and no_touch_block(coin, "开新仓"):
@@ -3198,6 +3212,38 @@ def _mult_by_contract(coin):
             if not _SYMS or bare not in _SYMS:
                 return k
     return 1
+
+
+# 🆕 2026-12-02（用户要求）：带倍数前缀的合约（1000PEPE/1000SHIB/1000000MOG/1MBABYDOGE…）
+#   **一律不跟单**（用户原话：带这么多个 0 的都是垃圾币），但识别到要**在跟单群提醒**，
+#   想做由用户自己去交易所开。
+_MULT_PREFIXES_COIN = ("1000", "1000000", "1M")
+_PREF_ALERTED = {}          # coin -> 上次提醒时间（30 分钟内不重复刷屏）
+
+
+def is_prefixed_coin(coin):
+    """是不是"倍数前缀"合约（1000PEPE / 1000000MOG / 1MBABYDOGE）。"""
+    c = str(coin or "").upper()
+    for pre in _MULT_PREFIXES_COIN:
+        if c.startswith(pre) and len(c) > len(pre) and c[len(pre):].isalnum():
+            return True
+    return False
+
+
+def _alert_prefixed_skip(coin, group, text=""):
+    """倍数合约只提醒、不下单（30 分钟内同币只提醒一次）。"""
+    now = time.time()
+    if now - float(_PREF_ALERTED.get(coin) or 0) < 1800:
+        return False
+    _PREF_ALERTED[coin] = now
+    try:
+        notify("【不跟·倍数合约】%s\n这类币（1000PEPE/1000SHIB/1MBABYDOGE 等）按你的规则**一律不跟单**。\n"
+               "信号已识别，想做请自己去币安开。\n来源：%s\n原文：%s"
+               % (coin, group or "-", (text or "")[:160]))
+    except Exception:
+        pass
+    log("   ⛔ 倍数合约不跟单（已提醒）：%s ｜ 来源 %s" % (coin, group or "-"))
+    return True
 
 
 def resolve_coin(raw):
@@ -5106,6 +5152,12 @@ def finalize_pending(open_pos):
     now = time.time()
     for coin in list(PENDING):
         p = PENDING[coin]
+        # 🆕 2026-12-02（用户要求）：倍数合约一律不跟，只提醒
+        if is_prefixed_coin(coin):
+            _alert_prefixed_skip(coin, p.get("group"),
+                                 (p["texts"][0] if p.get("texts") else ""))
+            PENDING.pop(coin, None)
+            continue
         # 去重但【保留博主给的先后顺序】。排序留到拿到入场价之后按"离入场由近到远"做 ——
         # 做空的「第一止盈74500 第二止盈70500」若按数值升序排，TP1 会错成最远那档 70500。
         tps = list(dict.fromkeys(p["tps"]))
