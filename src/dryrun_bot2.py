@@ -54,6 +54,8 @@ RISK_PER_TRADE = [50.0]        # 🆕 固定风险模式：每笔到止损最多
 UA_RISK_USD = [30.0]
 # 🆕 2026-12-03（用户要求）：单笔保证金上限 —— 止损很窄时反推出来的仓位会过大，超过就按上限降仓
 UA_MAX_MARGIN = [500.0]
+# 🆕 2026-12-03（用户要求）：浮盈达到 N% 就自动把止损移到开仓价（不管有没有到止盈）
+AUTO_BE_PCT = [4.0]
 
 # 路径只有一个来源：`config.base()`（读环境变量 SIGNAL_BOT_BASE，默认生产路径）。
 BASE = config.base()
@@ -384,6 +386,62 @@ def watch_naked():
             NAKED_WATCH.discard(coin)
         except Exception as e:
             _live_alert("裸仓看门狗补挂", coin, e, "该仓位止损 %s 仍未挂上" % sl)
+
+
+# ===== 🆕 2026-12-03（用户要求）：浮盈 ≥N% 自动移保本 =====
+def auto_be_on_profit(open_pos):
+    """持仓浮盈达到 AUTO_BE_PCT（默认 4%）就把止损移到开仓价 —— 不管有没有到止盈。
+
+    只往"更安全"的方向移（LONG 抬到开仓价、SHORT 压到开仓价），已经保本/更优的不动。
+    手工仓/归属待确认一律跳过（no_touch_block）。实盘会同步替换交易所止损单并核对。
+    """
+    if not open_pos:
+        return
+    try:
+        thr = float(AUTO_BE_PCT[0])
+    except Exception:
+        thr = 4.0
+    if thr <= 0:
+        return
+    for coin, tr in list(open_pos.items()):
+        try:
+            if tr.get("status") == "CLOSED" or tr.get("pending_fill") or tr.get("auto_be_done"):
+                continue
+            if no_touch_block(coin, "浮盈自动移保本", once=True):
+                continue
+            entry = float(tr.get("entry") or 0)
+            if entry <= 0:
+                continue
+            d = 1 if str(tr.get("dir")).upper() == "LONG" else -1
+            sl = tr.get("sl")
+            if isinstance(sl, (int, float)) and sl:
+                if (d == 1 and float(sl) >= entry) or (d == -1 and float(sl) <= entry):
+                    continue          # 已经是保本或更优，不需要动
+            px = price_of(coin)
+            if not isinstance(px, (int, float)) or px <= 0:
+                continue
+            gain = (px - entry) / entry * d
+            if gain < thr / 100.0:
+                continue
+            tr["sl"] = entry
+            tr["sl_provisional"] = False
+            tr["stop_src"] = "浮盈 %.1f%% 自动移保本" % (gain * 100)
+            tr["auto_be_done"] = True
+            STATE_DIRTY[0] = True
+            log("   🛡 %s 浮盈 %.2f%% ≥ %.1f%% → 止损自动移到开仓价 %.8g"
+                % (coin, gain * 100, thr, entry))
+            notify("【自动移保本】%s 浮盈 **%.2f%%**（≥%.1f%%）→ 止损已移到开仓价 %.8g"
+                   % (coin, gain * 100, thr, entry))
+            if tr.get("real_layer") == "实盘" and _BEXEC_OK:
+                try:
+                    q = _real_qty_or_estimate(coin, tr)
+                    if q:
+                        bexec.sync_sl(coin.upper() + "USDT", tr["dir"], entry, q)
+                        log("   ↳ [实盘] 已替换为保本止损（数量 %s）" % q)
+                except Exception as e:
+                    _live_alert("自动移保本", coin, e, "止损可能没挂上，请立刻核对交易所")
+        except Exception as e:
+            log("   ⚠️ 自动移保本检查异常 %s：%s" % (coin, str(e)[:80]))
 
 
 # ===== 周期对账（第2步后半段）：管“数量对不上” =====
@@ -3467,8 +3525,12 @@ def _ua_parse(txt):
                 "entry": _num(em.group(1)), "stop": _num(sm.group(1)), "tps": tps[:3],
                 "add": (_lv[1] if len(_lv) >= 2 else None), "tpl": _tpl}
     low = t.lower()
-    if ("stops be" in low or "sl moved to breakeven" in low or "move stops be" in low
-            or "moving stops be" in low or "stops be on" in low):
+    if re.search(r"stops?\s*(?:to\s+)?be\b|breakeven|\bbe guys\b|move\s+stops?|moving\s+stops?|"
+                 r"sl\s+(?:moved\s+)?to\s+be\b|保本", low):
+        # 🆕 2026-12-03：先按正文币种（支持 injective→INJ 这类别名），再退回持仓币名匹配
+        _c = find_coin_in_text(t)
+        if _c and _c in open_pos_ref:
+            return {"kind": "be", "coin": _c}
         for c in list(open_pos_ref.keys()):
             if c.upper() in t.upper():
                 return {"kind": "be", "coin": c}
@@ -6169,6 +6231,8 @@ def load_runtime():
                 UA_RISK_USD[0] = float(cfg["ua_risk_usd"])
             if cfg.get("ua_max_margin") is not None:
                 UA_MAX_MARGIN[0] = float(cfg["ua_max_margin"])
+            if cfg.get("auto_be_profit_pct") is not None:
+                AUTO_BE_PCT[0] = float(cfg["auto_be_profit_pct"])
             if cfg.get("fixed_margin"):
                 FIXED_MARGIN[0] = float(cfg["fixed_margin"])
             if cfg.get("fixed_leverage"):
@@ -8709,6 +8773,11 @@ def main():
                     check_real_stops(open_pos)
                 except Exception as e:
                     log("止损在线校验异常 " + str(e)[:100])
+                # 🆕 2026-12-03（用户要求）：浮盈 ≥4% 自动移保本（不管到没到止盈）
+                try:
+                    auto_be_on_profit(open_pos)
+                except Exception as e:
+                    log("自动移保本异常 " + str(e)[:100])
                 # 🆕 2026-09-18 用户新定的两条风控（只报警，不自动动手）
                 try:
                     check_float_alert(open_pos)        # 逐笔浮亏 ≥ 保证金 30% → 报警
