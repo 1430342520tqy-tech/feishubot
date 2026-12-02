@@ -4929,6 +4929,14 @@ def _apply_quote_update(g, upd):
                 log("   ⛔ 拒绝卡片更新：量级异常（stop=%s tps=%s mark=%s）"
                     % (upd.get("stop"), upd.get("tps"), _mk))
                 return
+        else:
+            # 🆕 取不到市价 → 无法做量级校验。宁可这次不更新（旧止损/止盈仍在），
+            #   也绝不把没校验过的 1000 倍换算价挂到交易所上。
+            notify("⚠️【卡片更新·已拒绝】%s 是倍数合约，但这次取不到市价、无法校验换算量级"
+                   "→ **不改止损/止盈**，请人工核对后手动处理\n原文止损 %s ｜ 止盈 %s"
+                   % (coin, upd.get("stop"), upd.get("tps")))
+            log("   ⛔ 拒绝卡片更新：取不到市价，无法校验倍数换算（不冒险）")
+            return
     if _mu > 1:
         if upd.get("stop") is not None:
             upd["stop"] = float(upd["stop"]) * _mu
