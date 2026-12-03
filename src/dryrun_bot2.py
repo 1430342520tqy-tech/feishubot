@@ -3969,6 +3969,7 @@ def merge_pending(coin, group, info=None, chart=None, imgs=None, t_sig=0, txt=""
                 mid, lo, hi = range_mid(float(rng[0]), float(rng[1]), coin)
                 p["entry"] = mid
                 p["entry_src"] = "区间中间值"
+                p.setdefault("_derived", []).append(mid)
                 p["range_note"] = "博主给的是区间 %.8g ~ %.8g → 按中间值 %.8g 开（已向上取整到合约精度）" % (lo, hi, mid)
             except Exception:
                 pass
@@ -4001,6 +4002,7 @@ def merge_pending(coin, group, info=None, chart=None, imgs=None, t_sig=0, txt=""
                 if _lo != _hi:
                     p["stop"] = (_lo + _hi) / 2.0
                     p["stop_src"] = "止损区间中间值"
+                    p.setdefault("_derived", []).append(p["stop"])
                     _sr_used = True
                     log("   ↳ 止损区间 %.8g~%.8g → 取中点 %.8g" % (_lo, _hi, p["stop"]))
             except Exception:
@@ -4032,6 +4034,7 @@ def merge_pending(coin, group, info=None, chart=None, imgs=None, t_sig=0, txt=""
                     _mid = (_lo + _hi) / 2.0
                     if _mid > 0 and _mid not in p["tps"]:
                         p["tps"].append(_mid)
+                        p.setdefault("_derived", []).append(_mid)
                         log("   ↳ 止盈区间 %.8g~%.8g → 取中点 %.8g" % (_lo, _hi, _mid))
             except Exception:
                 pass
@@ -5550,6 +5553,7 @@ def finalize_pending(open_pos):
         if p["stop"] is None and isinstance(entry, (int, float)) and entry:
             if isinstance(p.get("stop_pct"), (int, float)) and p["stop_pct"]:
                 p["stop"] = round(float(entry) * (1 - _d0 * float(p["stop_pct"]) / 100.0), 10)
+                p.setdefault("_derived", []).append(p["stop"])
                 p["stop_src"] = "百分比止损 %.2f%%" % float(p["stop_pct"])
                 log("   ↳ 百分比止损 %.2f%% → 止损位 %.8g" % (float(p["stop_pct"]), p["stop"]))
             elif tps:
@@ -5757,6 +5761,19 @@ def finalize_pending(open_pos):
                 _pm = 1.0
             for _n, _v in _nums:
                 if _v is None:
+                    continue
+                # 🆕 2026-12-03（用户报障 GRASS）：区间止盈取的是**算出来的中间值**
+                #   （0.3329~0.3459 → 0.3394），原文当然找不到 → 以前会误拒清晰信号。
+                #   这里把「机器人自己算出来的派生值」放行；**不是派生值又不在原文的，照样拒**。
+                _is_derived = False
+                try:
+                    for _dv in (p.get("_derived") or []):
+                        if abs(float(_dv) - float(_v)) <= max(1e-12, abs(float(_v)) * 1e-9):
+                            _is_derived = True
+                            break
+                except Exception:
+                    _is_derived = False
+                if _is_derived:
                     continue
                 # 🆕 2026-12-02：定点写法（小价格不再被 %.8g 变成科学计数法而误拒）；
                 #   倍数合约同时接受"合约价"和"原文裸币价"两种写法（除以倍数）——
