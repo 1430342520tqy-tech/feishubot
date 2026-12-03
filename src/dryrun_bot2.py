@@ -3036,8 +3036,10 @@ def parse_text(text):
               "或「跌到95第一笔，90第二笔」）→ entryLegs=[点位1,点位2,...] 按出现顺序，entry 留 null；"
               "⑤ 止损若给的是区间 → stopRange=[小,大]；"
               "⑥ 【百分比止损】若写「带个3%止损」「3%止损」→ stopPct=3（只填数字），stop 留 null；"
-              "⑦ 止盈若是区间（如「止盈2400到2350」）→ targetRanges=[[2350,2400]]，不要塞进 targets；"
-              "⑧ 一档止盈只给一个数就放 targets；多个止盈按顺序放 targets。"
+              "⑦ 【关键】止盈用连字符/减号分隔的多个价格 = **多档止盈**（如「止盈: 0.3329-0.3459」→ "
+              "targets=[0.3329,0.3459]；「止盈: 65.96-68.6-72.9」→ targets=[65.96,68.6,72.9]），"
+              "**不要**当区间；只有写成「A到B」「A至B」「A~B」这种才填 targetRanges=[[B,A]]；"
+              "⑧ 一档止盈只给一个数就放 targets；多个止盈按原文顺序放 targets。"
               "重要：方向必须按原文判断（做多/多/空/做空/LONG/SHORT）。")
     body = {"model": TEXT_MODEL_NAME, "temperature": 0,
             "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": text[:900]}]}
@@ -3799,6 +3801,19 @@ def fast_parse(txt):
         for _v in _nums[:TP_TIERS]:
             if _v > 0 and _v not in tps:
                 tps.append(_v)
+    # 🆕 2026-12-03：真区间（「止盈 79000到80000」）的两个端点**不是两档止盈**，
+    #   要从 tps 里剔除，交给下面的 targetRanges 折成中点；连字符（-）才算多档。
+    _tp_rr = []
+    for _a, _b in re.findall(
+            r"(?:止盈|目标位?|targets?)[^0-9]{0,10}\$?([0-9]*\.?[0-9]+)\s*"
+            r"(?:到|至|~|～)\s*\$?([0-9]*\.?[0-9]+)", txt):
+        try:
+            _lo, _hi = sorted([float(_a), float(_b)])
+            _tp_rr.append((_lo, _hi))
+        except Exception:
+            pass
+    if _tp_rr:
+        tps = [t for t in tps if not any(lo - 1e-9 <= t <= hi + 1e-9 for lo, hi in _tp_rr)]
     # 保留博主给的先后顺序（不要按数值排序）：做空时数值排序会把最远那档排到最前，
     # 再截断到 3 档就会把【最近的止盈】丢掉。最终档位顺序在 finalize_pending 里按"离入场近→远"再规整一次。
     tps = list(dict.fromkeys(tps))[:TP_TIERS]
@@ -3866,8 +3881,10 @@ def fast_parse(txt):
     if _msr:
         out_stop_range = [float(_msr.group(1)), float(_msr.group(2))]
     # ④ 止盈区间：止盈2400到2350
+    # ⚠️ 2026-12-03（用户报障）：连字符 "-" 是**多档止盈分隔符**（0.3329-0.3459 = TP1/TP2），
+    #   不是区间；只有「到/至/~」才算区间。所以这里**不能**把 "-" 当区间分隔符。
     _mtr = re.findall(r"(?:止盈|目标位?|targets?)[^0-9]{0,10}\$?([0-9]*\.?[0-9]+)\s*"
-                      r"(?:到|至|~|～|-|—|–)\s*\$?([0-9]*\.?[0-9]+)", txt)
+                      r"(?:到|至|~|～)\s*\$?([0-9]*\.?[0-9]+)", txt)
     if _mtr:
         out_tp_ranges = [[float(a), float(b)] for a, b in _mtr]
     if not (stop or add or entry or tps or out_legs or out_stop_pct or out_stop_range or out_tp_ranges):
@@ -4023,8 +4040,11 @@ def merge_pending(coin, group, info=None, chart=None, imgs=None, t_sig=0, txt=""
             p["stop_pct"] = float(_sp)
             log("   ↳ 识别到百分比止损 %.2f%%（按开仓价折算止损位）" % float(_sp))
         # ===== 止盈区间 → 取中点（用户规则 3）=====
+        # ⚠️ 2026-12-03：如果同一条信息已经给了明确的 targets（多档止盈），就**不再**把
+        #   targetRanges 折成中点 —— 否则「0.3329-0.3459」会被 AI 当区间，最后变成"中点+端点"三档。
         _ranges = []
-        for _tr in (info.get("targetRanges") or []):
+        _has_tgts = any(isinstance(x, (int, float)) for x in (info.get("targets") or []))
+        for _tr in (() if _has_tgts else (info.get("targetRanges") or [])):
             try:
                 if isinstance(_tr, (list, tuple)) and len(_tr) == 2:
                     _lo, _hi = sorted([float(_tr[0]), float(_tr[1])])
