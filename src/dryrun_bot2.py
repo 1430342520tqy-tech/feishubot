@@ -3083,6 +3083,80 @@ def _expect_lines(entry, sl, tps, margin, notional, d, lev=None):
     return out
 
 
+# 🆕 2026-12-03（用户要求）：图片卡片解析 —— 博主常发"结果卡/持仓卡"（币种只在图里）。
+#   只在这些群启用；只在**文字里没有币种**时用来补币种，绝不因此新建开仓信号。
+CARD_OCR_GROUPS = ["ltt公会mia-姆少聚合"]
+_CARD_IMG_CACHE = {}
+
+
+def read_card_image(img_path):
+    """读博主的结果卡/持仓卡截图，返回 dict（symbol/side/leverage/avg_price/last_price/roe/card_type）。
+
+    ⚠️ 只读、只用于「这条消息说的是哪个币」；**绝不用它下单**。
+    失败/低置信度返回 None（调用方保持原行为）。
+    """
+    try:
+        import hashlib
+        h = hashlib.md5(open(img_path, "rb").read()).hexdigest()
+    except Exception:
+        return None
+    if h in _CARD_IMG_CACHE:
+        return _CARD_IMG_CACHE[h]
+    try:
+        import base64
+        b64 = base64.b64encode(open(img_path, "rb").read()).decode()
+        body = {
+            "model": VISION_MODEL_NAME, "temperature": 0,
+            "messages": [
+                {"role": "system",
+                 "content": "You read trading-card screenshots from a crypto channel. STRICT JSON only."},
+                {"role": "user", "content": [
+                    {"type": "text", "text":
+                        "Extract exactly as printed: symbol (must end with USDT), side (LONG/SHORT; "
+                        "做多/多=LONG, 做空/空=SHORT), leverage (integer, strip x), avg_price (持仓均价), "
+                        "last_price (目前价格), roe_pct (the big percentage), card_type: "
+                        "'position_result' if it shows an existing position with avg/last, "
+                        "'signal' if a new entry signal, else 'other'. "
+                        "Return JSON {\"symbol\":..,\"side\":..,\"leverage\":..,\"avg_price\":..,"
+                        "\"last_price\":..,\"roe_pct\":..,\"card_type\":..,\"confidence\":0-1}. "
+                        "Unreadable fields = null. JSON only."},
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b64}},
+                ]},
+            ],
+        }
+        r = requests.post(DS_API, headers={"Authorization": "Bearer " + DS_KEY,
+                                           "Content-Type": "application/json"},
+                          json=body, timeout=60)
+        m = re.search(r"\{[\s\S]*\}", r.json()["choices"][0]["message"]["content"])
+        d = json.loads(m.group(0)) if m else None
+        _CARD_IMG_CACHE[h] = d
+        return d
+    except Exception as e:
+        log("   ⚠️ 读卡片图失败（忽略，不影响消息处理）：%s" % str(e)[:100])
+        return None
+
+
+def coin_from_card_image(imgs, group):
+    """从消息附图里读币种（仅限 CARD_OCR_GROUPS，且置信度够、币在币安清单里）。"""
+    try:
+        if not imgs or group not in CARD_OCR_GROUPS:
+            return None
+        d = read_card_image(imgs[-1]) or {}
+        sym = str(d.get("symbol") or "").upper()
+        conf = float(d.get("confidence") or 0)
+        if conf < 0.8 or not sym.endswith("USDT"):
+            return None
+        base = sym[:-4]
+        if _SYMS and base not in _SYMS:
+            return None
+        log("   🖼 图片解析：%s %s %sx（均价 %s ｜ 现价 %s ｜ %s%% ｜ %s）"
+            % (sym, d.get("side"), d.get("leverage"), d.get("avg_price"),
+               d.get("last_price"), d.get("roe_pct"), d.get("card_type")))
+        return base
+    except Exception:
+        return None
+
+
 def _gap_text(d, my_px, blog_px):
     """「市价差」一行：只给百分比 + 有利/追高/追空，不写具体价格。
 
@@ -8320,7 +8394,7 @@ def main():
                         # 放在多币种拆分**之前**，任何分支都无法把它推成【博主指令】。
                         # 只含"止盈达成"的通报 → 按用户第 9 条回报**你自己的持仓**。
                         if _CLOSE_ANNOUNCE.search(txt):
-                            _c0 = find_coin_in_text(txt)
+                            _c0 = find_coin_in_text(txt) or coin_from_card_image(imgs, g)
                             _tp_only = bool(re.search(
                                 r"(TP\s?\d?\s*(hit|nailed|done|reached|filled)|take[- ]?profit\s*(hit|reached)|"
                                 r"止盈.{0,6}(达成|到了|命中|触发|已到))", txt, re.I)) and not bool(re.search(
@@ -8594,6 +8668,15 @@ def main():
                             log("   ↳ 判定为博主管理类消息但无明确动作 → 不动作：%s" % txt[:80])
                             continue
                         if _act:
+                            # 🆕 2026-12-03（用户实测报障）：博主的"此单结束/全部平仓"原文常常**没有币种**，
+                            #   币种只在附图（结果卡）里。这里用图片补币种，避免把「JUP 这一单结束」
+                            #   当成「全部持仓平仓」。
+                            _img_coin = False
+                            if not coin and imgs:
+                                _ic = coin_from_card_image(imgs, g)
+                                if _ic:
+                                    coin = _ic
+                                    _img_coin = True
                             # 🆕 2026-12-02（用户要求）：**无币种的管理指令直接过滤、不推送**。
                             #   实测噪声：「翻倍 穩健可減倉提損」没有币种 → 以前会推一条「动作：减仓｜币种：?」。
                             #   唯一例外 close_all（全部平仓）：它本身就是"对全部仓位"的意思，
@@ -8603,8 +8686,13 @@ def main():
                                     % (_act, txt[:80].replace("\n", " ")))
                                 continue
                             # 用户要求：术语一律中文（原来推的是 close_all 这种英文）
-                            notify("【博主指令】%s\n群：%s  时间：%s\n动作：%s\n原文：%s"
-                                   % (coin or "全部持仓", g, when, _ACT_CN.get(_act, _act), txt[:200]))
+                            _act_txt = _ACT_CN.get(_act, _act)
+                            if coin and _img_coin and _act == "close_all":
+                                _act_txt = "平仓（该币）"      # 图里是某个币 → 不是"全部持仓"
+                            notify("【博主指令·仅提醒】%s%s\n群：%s  时间：%s\n动作：%s\n原文：%s\n"
+                                   "（机器人**不会自动执行**，请自行操作）"
+                                   % (coin or "全部持仓", "（币种来自图片）" if _img_coin else "",
+                                      g, when, _act_txt, txt[:200]))
                             continue
                         # （结单/止盈止损通报 已在上面第 ① 挡处理，这里不再重复判断）
                         if coin and dirc in ("LONG", "SHORT") and _text_info:
