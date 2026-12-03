@@ -3083,8 +3083,30 @@ def _expect_lines(entry, sl, tps, margin, notional, d, lev=None):
     return out
 
 
+def _gap_text(d, my_px, blog_px):
+    """「市价差」一行：只给百分比 + 有利/追高/追空，不写具体价格。
+
+    🆕 2026-12-03（用户要求）：卡片里必须能一眼看出「当前市价 vs 博主开仓价」差多少，
+    有利不利都要显示。百分比 = (现价 - 博主价) / 博主价，带正负号（正=现价更高）。
+    """
+    try:
+        my_px = float(my_px)
+        blog_px = float(blog_px)
+        if my_px <= 0 or blog_px <= 0:
+            return None
+        raw = (my_px - blog_px) / blog_px * 100.0
+        fav = (blog_px - my_px) * d > 0        # 对我们有利（多单买得更低 / 空单空得更高）
+        if abs(raw) < 0.005:
+            return "市价差：0.00%（持平）"
+        if fav:
+            return "市价差：%+.2f%%（有利）" % raw
+        return "市价差：%+.2f%%（%s）" % (raw, "追高" if d == 1 else "追空")
+    except Exception:
+        return None
+
+
 def fmt_open_simple(coin, dirc, src, when, my_px, blog_px, sl, tps, margin, notional, timing,
-                    mode="filled", note="", tp_fallback=False):
+                    mode="filled", note="", tp_fallback=False, mkt=None):
     d = 1 if dirc == "LONG" else -1
     L = []
     if mode == "pending":
@@ -3102,6 +3124,10 @@ def fmt_open_simple(coin, dirc, src, when, my_px, blog_px, sl, tps, margin, noti
     else:
         L.append("交易所成交：均价 %.8g" % my_px)
     L.append("博主的开仓价：%.8g" % blog_px)
+    _g = _gap_text(d, mkt if isinstance(mkt, (int, float)) and mkt else my_px,
+                   blog_px if isinstance(blog_px, (int, float)) else my_px)
+    if _g:
+        L.append(_g)
     L.append("")
     if sl:
         L.extend(_expect_lines(my_px, sl, tps or [], margin, notional, d))
@@ -3120,7 +3146,7 @@ def fmt_open_simple(coin, dirc, src, when, my_px, blog_px, sl, tps, margin, noti
 def fmt_plan(coin, direction, entry, sl, tps, src, when, note="", add=None, timing=None,
              signal_entry=None, signal_src=None, crossed=False, entry_mode="市价",
              entry_orders=None, entry_note="", real_fill=None, pending_limit=False,
-             margin=None, notional=None, lev_override=None):
+             margin=None, notional=None, lev_override=None, mkt=None):
     d = 1 if (direction or "LONG").upper() == "LONG" else -1
     _m = float(margin) if margin is not None else MARGIN
     _n = float(notional) if notional is not None else NOTIONAL
@@ -3167,6 +3193,9 @@ def fmt_plan(coin, direction, entry, sl, tps, src, when, note="", add=None, timi
         L.append("你的开仓价：市价")
     if isinstance(signal_entry, (int, float)) and signal_entry:
         L.append("博主的开仓价：%.8g（%s读到）" % (signal_entry, signal_src or "图上/卡片/文字"))
+        _g = _gap_text(d, mkt if isinstance(mkt, (int, float)) and mkt else entry, signal_entry)
+        if _g:
+            L.append(_g)
     else:
         L.append("博主的开仓价：未读到（按 CMP 市价理解）")
     ref = signal_entry if isinstance(signal_entry, (int, float)) and signal_entry else entry
@@ -5910,7 +5939,7 @@ def finalize_pending(open_pos):
                                p["stop"], tps, _margin, _notional, timing,
                                mode=("pending" if _pending_limit else "filled"),
                                note=(("当前已持 %d 笔（上限 %d）" % (len(open_pos), MAX_OPEN)) if over_cap else ""),
-                               tp_fallback=tp_fallback)
+                               tp_fallback=tp_fallback, mkt=mkt)
         notify(_txt)
         tm["push"] = time.time() - t_push0
         with open(TRADES, "a", encoding="utf-8") as f:
