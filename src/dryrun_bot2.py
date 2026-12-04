@@ -3532,6 +3532,21 @@ def ua_arb_parse(txt):
     reg = _ua_parse(t) or None
     ai = {}
     low = t.lower()
+    _ENTRY_VERB = (r"(longing|longed|going long|went long|going short|shorted|shorting|buying|"
+                   r"做多|做空|市價多|市價空|市价多|市价空)")
+    # 🆕 2026-12-04（全量回测发现）：结单/入场成交/离场/现货 通报**不是新开仓**。
+    #   典型：「Trade Closed — VELVET/USDT LONG」「Entry 1 Filled」「Out of ZEC」「Buying ZEC spot」
+    #   这些如果被模型判成 open，会在平仓通报上再开一单 —— 必须先挡掉。
+    if re.search(r"(trade closed|closed|closing|out of|fully closed|exit(ed)?\b|"
+                 r"平仓|平倉|出局|結單|结单)", low) and not re.search(_ENTRY_VERB, low):
+        return {"kind": "info"}
+    if re.search(r"(entry\s*\d?\s*filled|tp\s?\d?\s*(hit|nailed)|止盈.{0,6}(拿下|触发|觸發|命中)|"
+                 r"stopped\s+(out|be))", low) and not re.search(_ENTRY_VERB, low):
+        return {"kind": "info"}
+    if re.search(r"\bspot\b", low) and not re.search(
+            r"(longing|longed|going long|went long|做多|市價多|市价多)", low):
+        c = (reg or {}).get("coin") or find_coin_in_text(t)
+        return {"kind": "spot", "coin": (c or None)}
     need_ai = (reg is not None) or any(k in low for k in (
         "long", "short", "cmp", " tp", "sl", "stop", "be", "trim", "spot"))
     if need_ai:
