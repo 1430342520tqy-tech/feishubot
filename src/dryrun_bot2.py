@@ -3509,6 +3509,11 @@ _AMBIG_TICKERS = {
     "LONG", "SHORT", "ENTRY", "BREAK", "ABOVE", "BELOW", "SUPPORT", "RESISTANCE",
 }
 
+# 🆕 2026-12-03（INIT 报障）：多币种拆分时忽略的管理用词 —— 它们同时也是币安合约名
+#   （BE / MOVE 都是真实合约），正文 "trim / move stops BE" 会把单币信号拆成 3 个币。
+_SPLIT_IGNORE = {"BE", "MOVE", "TRIM", "ADD", "HOLD", "OUT", "CUT", "CMP", "TP", "SL",
+                 "COIN", "COINS"}
+
 _LTT_SIG = re.compile(r"#\s*([A-Za-z0-9]+)\s*(?:輕倉|轻仓)?\s*市[價价]\s*([多空])\s*(?:進場|进场)?\s*[:：]?\s*([\d]+(?:\.[\d]+)?)")
 _LTT_TP = re.compile(r"止[盈益]\s*[:：]\s*(.*?)\s*止[損损]\s*[:：]\s*([\d]+(?:\.[\d]+)?)")
 
@@ -3774,7 +3779,7 @@ def fast_parse(txt):
     #    分段规则：每个止盈类关键词后取到【下一个任意关键词】为止，
     #    这样既不会漏档，也不会把紧跟着的止损/加仓数字误当成止盈。
     _BOUND = (r"(?:止盈|目标位?|targets?|take\s*profits?|(?:TP|Tp|tp)\s?\d?|止损|stop[ -]?loss|SL|"
-              r"加仓|DCA|入场|进场|Entry)")
+              r"close\s*under|under\b|stops?\b|加仓|DCA|入场|进场|Entry)")
     _kw = list(re.finditer(_BOUND, txt, re.I))
     for _i, _m in enumerate(_kw):
         if not re.match(r"(?:止盈|目标位?|targets?|take\s*profits?|(?:TP|Tp|tp)\s?\d?)",
@@ -3790,6 +3795,10 @@ def fast_parse(txt):
         _seg = re.sub(r"[0-9]*\.?[0-9]+\s*(?:[-~～至]\s*[0-9]*\.?[0-9]+\s*)?%", " ", _seg)
         for _mx in re.finditer(r"([0-9]*\.?[0-9]+)(\s*%)?", _seg):
             if _mx.group(2):
+                continue
+            # 🆕 2026-12-03（INIT 报障）：`1H close under ...` 里的 1 是**时间周期**，不是止盈价
+            _tail = _seg[_mx.end():_mx.end() + 4]
+            if re.match(r"\s*[HhDdMm]\b", _tail) or re.match(r"\s*(?:小时|分钟|天|周)", _tail):
                 continue
             try:
                 _nums.append(float(_mx.group(1)))
@@ -4954,7 +4963,9 @@ def split_by_coin(txt):
     for seg in _units:
         if not seg:
             continue
-        _cs = coins_in_order(seg)
+        # 🆕 2026-12-03（INIT 报障）：管理句里的 move / BE / trim / add 等词也是币安合约名，
+        #   会被当成"多币种"把单币消息拆坏。这里在多币种拆分时忽略这批管理用词。
+        _cs = [c for c in coins_in_order(seg) if c not in _SPLIT_IGNORE]
         if _cs:
             c = _cs[0]
             if c in seen:
@@ -8450,7 +8461,10 @@ def main():
                         # 例：「原油Cl跌破97空，100.7止损，93止盈。 Sol突破102.5多，止损100，止盈107到110。」
                         # 不再整条当成"笼统总结"丢掉，而是拆成 CL / SOL 两条独立信号请你逐个确认。
                         _segs = split_by_coin(txt)
-                        if len(_segs) >= 2:
+                        # 🆕 2026-12-03（INIT 报障）：UA/Neil 的单子**一定是单币**，
+                        #   他的正文里常出现 "move stops BE" 这类词，会被多币种拆分器当成 MOVE/BE 两个币
+                        #   → 把单币信号拆坏。UA 群直接跳过拆分，交给 _ua_parse。
+                        if len(_segs) >= 2 and g != UA_GROUP:
                             log("   ↳ 多币种消息，按币拆开：%s" % [c for c, _ in _segs])
                             _names = []
                             # 🆕 2026-09-17 用户报障修复：多币种分支原来**完全不读图**
