@@ -344,6 +344,8 @@ def watch_naked():
     for coin, tr in list(open_pos_ref.items()):
         if tr.get("real_layer") != "实盘" or tr.get("pending_fill"):
             continue
+        if tr.get("user_managed"):
+            continue          # 🔒 用户手动改过 → 连裸仓都不补
         # 🆕 2026-09-18 归属待确认 + 二轮 F3：**不补挂止损**。
         #   补挂 = 拿机器人的数量去动真实仓位（用户 09-18 要求：回话之前一律不发真单）。
         # ⚠️ 二轮改掉了这里**错误的前提注释**（一轮原文："手工仓进不了 open_pos（real_plan_open 已拦）"）：
@@ -407,6 +409,8 @@ def auto_be_on_profit(open_pos):
         try:
             if tr.get("status") == "CLOSED" or tr.get("pending_fill") or tr.get("auto_be_done"):
                 continue
+            if tr.get("user_managed"):
+                continue          # 🔒 用户手动改过 → 不自动移保本
             if no_touch_block(coin, "浮盈自动移保本", once=True):
                 continue
             entry = float(tr.get("entry") or 0)
@@ -1073,15 +1077,31 @@ def watch_entries():
 
             if filled_qty > 0 and not any_live:
                 # ===== 成交完成 → 挂止盈 + 止损 =====
+                # 🆕 2026-12-04（RIVER 事故）：博主在「挂单后、成交前」补的止盈/止损，
+                #   必须以**持仓里的最新值**为准。旧代码用挂单瞬间的 w["tps"]/w["stop"]
+                #   （2R 兜底 + 5% 硬止损）→ 成交后挂的还是机器人的硬止盈止损，博主的三档全丢。
+                _tr = open_pos_ref.get(coin)
                 _tps = [dict(t) if isinstance(t, dict) else {"price": float(t)} for t in (w.get("tps") or [])]
+                try:
+                    _latest = [float(x) for x in ((_tr or {}).get("tps") or [])]
+                except Exception:
+                    _latest = []
+                if _latest:
+                    _tps = [{"price": x} for x in _latest[:3]]
+                    log("   ↳ [实盘成交] 用持仓里的最新止盈 %s（不用挂单时的旧计划）" % _latest[:3])
                 try:      # 数量按实际成交量、按用户权重（2/5、2/5、1/5）重算
                     _parts = bexec.split_tp_qty_w(w["sym"], filled_qty, _tps)
                     for t, _q in zip(_tps, _parts):
                         t["qty"] = bexec.fmt_qty(w["sym"], _q)
                 except Exception:
                     pass
-                _tr = open_pos_ref.get(coin)
                 _stop_use = w.get("stop")
+                try:
+                    _sl_latest = (_tr or {}).get("sl")
+                    if _sl_latest and not (_tr or {}).get("sl_provisional"):
+                        _stop_use = float(_sl_latest)
+                except Exception:
+                    pass
                 if not _stop_use and (avg_px or w.get("assumed_entry")):
                     _d0 = 1 if w["dir"] == "LONG" else -1
                     _stop_use = round(float(avg_px or w.get("assumed_entry")) * (1 - _d0 * 0.05), 10)
@@ -1096,11 +1116,31 @@ def watch_entries():
                     _tr["pending_fill"] = False
                     _tr["fill_qty"] = filled_qty
                     _tr["fill_px"] = avg_px
+                    # 记录「机器人实际挂上去的」止损/止盈，供后续比对识别用户手动改单
+                    try:
+                        if _stop_use:
+                            _tr["sl"] = float(_stop_use)
+                            _tr["sl_provisional"] = False
+                    except Exception:
+                        pass
+                    try:
+                        _tr["tps"] = [float(t["price"]) for t in _tps
+                                      if isinstance(t, dict) and t.get("price")]
+                    except Exception:
+                        pass
+                    _slp = (_res or {}).get("sl")
+                    if isinstance(_slp, dict) and _slp.get("algoId"):
+                        _tr["real_sl_id"] = _slp["algoId"]
+                    try:
+                        _tr["real_tp_ids"] = [(x.get("orderId") if isinstance(x, dict) else None)
+                                              for x in ((_res or {}).get("tps") or [])]
+                    except Exception:
+                        pass
                     STATE_DIRTY[0] = True
                     # 🆕 2026-11-23：成交后若止损卡已到且空间>5.5% → 立即减仓到 50U 风险
-                    if w.get("stop"):
+                    if _stop_use and not _tr.get("user_managed"):
                         try:
-                            _card_apply(coin, _tr, w.get("stop"))
+                            _card_apply(coin, _tr, _stop_use)
                         except Exception as _e:
                             log("   ⚠️ 成交后卡片处理异常 %s" % str(_e)[:120])
                 # ⚠️ 评估 M2（我自己写错的）：绝不能丢弃返回值、无条件报"已挂"。
@@ -1846,6 +1886,48 @@ def _monitor_live(coin, tr, open_pos):
         _live_finalize(coin, tr, open_pos, why)
 
 
+def _stops_on(sym):
+    """列出该合约上所有【止损类】挂单（Algo + 经典），返回 [{id, trig, qty, kind}]。"""
+    out = []
+    try:
+        for a in (bexec.open_algo_orders(sym) or []):
+            if str(a.get("orderType") or "").upper() not in ("STOP_MARKET", "STOP"):
+                continue
+            try:
+                out.append({"id": str(a.get("algoId") or ""), "trig": float(a.get("triggerPrice") or 0),
+                            "qty": float(a.get("quantity") or 0), "kind": "algo"})
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:
+        for o in (bexec.open_orders(sym) or []):
+            if str(o.get("type") or "").upper() not in ("STOP", "STOP_MARKET"):
+                continue
+            try:
+                out.append({"id": str(o.get("orderId") or ""),
+                            "trig": float(o.get("stopPrice") or o.get("price") or 0),
+                            "qty": float(o.get("origQty") or 0), "kind": "classic"})
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return out
+
+
+def _mark_user_managed(coin, tr, why):
+    """🆕 2026-12-04（用户硬规则）：只要发现止损/止盈被人手动改过 → 永久锁定，机器人不再动它。"""
+    if tr.get("user_managed"):
+        return
+    tr["user_managed"] = True
+    tr["user_managed_why"] = str(why)[:160]
+    STATE_DIRTY[0] = True
+    log("   🔒 %s 检测到手动改单（%s）→ 已锁定，机器人不再改它的止损/止盈" % (coin, str(why)[:80]))
+    notify("【已锁定·不再动它】%s\n检测到该仓的止损/止盈被**手动改过**（%s）。\n"
+           "按你的规则：**机器人从此不再动这个仓的止损/止盈**（不补挂、不替换、不撤单）。\n"
+           "需要交回机器人管理时，直接跟我说，我手动给你解除。" % (coin, str(why)[:120]))
+
+
 def check_real_stops(open_pos):
     """每约 30 秒：核对每个实盘仓是否有有效止损单，缺失 → 补挂/告警（用户方案 3）。"""
     if not _BEXEC_OK:
@@ -1853,6 +1935,8 @@ def check_real_stops(open_pos):
     for coin, tr in list(open_pos.items()):
         if tr.get("real_layer") != "实盘" or tr.get("pending_fill") or tr.get("real_closed"):
             continue
+        if tr.get("user_managed"):
+            continue          # 🔒 用户手动改过 → 一律不动
         if no_touch_block(coin, "止损单在线校验"):
             continue
         sym = coin.upper() + "USDT"
@@ -1864,22 +1948,26 @@ def check_real_stops(open_pos):
         if qn <= 0:
             continue
         sl = tr.get("sl") or tr.get("entry")
-        ok = False
+        ok, foreign = False, None
         try:
-            for a in (bexec.open_algo_orders(sym) or []):
-                if str(a.get("orderType") or "").upper() != "STOP_MARKET":
+            for _s in _stops_on(sym):
+                if _s["trig"] <= 0 or _s["qty"] < 0.9 * qn:
                     continue
-                try:
-                    trig = float(a.get("triggerPrice") or 0)
-                    aq = float(a.get("quantity") or 0)
-                except Exception:
-                    continue
-                if sl and abs(trig - float(sl)) / max(1e-9, float(sl)) < 0.005 and aq >= 0.9 * qn:
+                if tr.get("real_sl_id") and _s["id"] == str(tr["real_sl_id"]):
                     ok = True
                     break
+                if sl and abs(_s["trig"] - float(sl)) / max(1e-9, float(sl)) < 0.005:
+                    ok = True
+                    break
+                foreign = _s
         except Exception:
             continue
         if ok:
+            continue
+        if foreign:
+            # 🆕 2026-12-04（RIVER 事故）：交易所上有止损，但不是机器人挂的（用户手动改的）。
+            #   旧逻辑会 sync_sl → 先撤单再挂机器人的硬止损，把用户的保本损撤掉。现在：锁定，什么都不做。
+            _mark_user_managed(coin, tr, "交易所止损 %.8g 不是机器人挂的" % foreign["trig"])
             continue
         try:
             bexec.sync_sl(sym, tr["dir"], sl, qn)
@@ -5192,6 +5280,10 @@ def _card_apply(coin, tr, new_stop):
        · 限价未成交 → 撤旧单，按 50U 风险重算保证金后重挂（4h 从原信号时间）
        · 已成交：止损空间 ≤5.5% → 只换止损；>5.5% → 减仓到 50U 风险
     """
+    # 🆕 2026-12-04（用户硬规则）：手动改过止损/止盈的仓 → 锁死，卡片更新也不动
+    if tr.get("user_managed"):
+        log("   🔒 %s 已锁定（用户手动改过）→ 卡片更新不再动它" % coin)
+        return
     try:
         entry = float(tr.get("entry") or 0)
         stop = float(new_stop)
@@ -5244,6 +5336,11 @@ def _card_apply(coin, tr, new_stop):
 def _apply_quote_update(g, upd):
     """把更新并进「持仓/待确认/待审批」；**绝不新建信号**（用户 2026-11-12 要求）。"""
     coin = upd["coin"]
+    # 🆕 2026-12-04（用户硬规则）：该仓被手动改过止损/止盈 → 锁定，博主的更新也不再套用
+    _tr0 = open_pos_ref.get(coin)
+    if _tr0 is not None and _tr0.get("user_managed"):
+        log("   🔒 %s 已锁定（用户手动改过）→ 忽略本次止损/止盈更新" % coin)
+        return None
     # 🆕 2026-12-02：倍数合约（1000PEPE…）的止盈/止损卡里是**裸币价**（0.000003547），
     #   而持仓/挂单都是合约价（0.003547）。这里统一换算一次 —— 不换的后果不是"没生效"，
     #   而是把 0.000003547 当成止盈价挂上去 → 现价本来就高于它 → **立刻被判成止盈成交**。
