@@ -3501,6 +3501,119 @@ def _alert_prefixed_skip(coin, group, text=""):
     return True
 
 
+# 🆕 2026-12-04（用户同意第 2 步）：UA 群改为「模型理解 + 规则裁决」，先灰度（只解析不下单）
+UA_ARB = [True]
+UA_ARB_GREY = [True]
+
+
+def _num_in_text(txt, v, tol=0.002):
+    """价格是否能从原文找到（容差 0.2%）—— 防模型编造数字。"""
+    try:
+        v = float(v)
+    except Exception:
+        return False
+    for m in re.findall(r"\d[\d,]*(?:\.\d+)?", txt or ""):
+        try:
+            x = float(m.replace(",", ""))
+        except Exception:
+            continue
+        if x > 0 and abs(x - v) / x <= tol:
+            return True
+    return False
+
+
+def ua_arb_parse(txt):
+    """UA 解析（模型优先）：模型给语义 → 正则补/校验 → 规则否决。
+
+    返回结构同 _ua_parse（kind/coin/dir/entry/stop/tps/tpl/entry_is_cmp/_mult/add）。
+    任何一条硬规则不过（币不在清单、止损方向反了、没有价位）→ 返回 None，不下单。
+    """
+    t = txt or ""
+    reg = _ua_parse(t) or None
+    ai = {}
+    low = t.lower()
+    need_ai = (reg is not None) or any(k in low for k in (
+        "long", "short", "cmp", " tp", "sl", "stop", "be", "trim", "spot"))
+    if need_ai:
+        try:
+            ai = parse_text(t) or {}
+        except Exception:
+            ai = {}
+
+    def _price(v):
+        return v if (v is not None and _num_in_text(t, v)) else None
+
+    # 移保本：正则优先，模型补币种
+    if reg and reg.get("kind") == "be":
+        return reg
+    if (ai.get("manage_action") == "move_stop_to_cost") and ai.get("coin"):
+        c = str(ai["coin"]).upper()
+        if not _SYMS or c in _SYMS:
+            return {"kind": "be", "coin": c}
+
+    # 现货
+    if reg and reg.get("kind") == "spot":
+        return reg
+
+    # 开仓：正则与模型各一份，取互补
+    coin = (reg or {}).get("coin") or (str(ai.get("coin") or "").upper() or None)
+    dirc = (reg or {}).get("dir") or ai.get("direction")
+    if not coin or dirc not in ("LONG", "SHORT"):
+        return None
+    if _SYMS and coin not in _SYMS:
+        return None
+    entry = _price((reg or {}).get("entry"))
+    if entry is None and reg and reg.get("entry_is_cmp"):
+        entry = None
+    if entry is None:
+        entry = _price(ai.get("entry"))
+    stop = _price((reg or {}).get("stop"))
+    if stop is None:
+        stop = _price(ai.get("stop"))
+    tps = []
+    for x in ((reg or {}).get("tps") or []):
+        if _price(x) is not None:
+            tps.append(x)
+    if not tps and (reg or {}).get("tpl") in ("T1",):
+        for x in (ai.get("targets") or []):
+            if _price(x) is not None and not any(abs(float(x) - float(y)) / max(1e-9, float(y)) < 0.002
+                                                 for y in tps):
+                tps.append(x)
+    # 硬规则：至少有一个价位；止损必须在入场正确一侧
+    if entry is None and stop is None:
+        return None
+    if entry is not None and stop is not None:
+        if (dirc == "LONG" and float(stop) >= float(entry)) or \
+                (dirc == "SHORT" and float(stop) <= float(entry)):
+            log("   ⛔ [UA仲裁] 止损 %.8g 在入场 %.8g 的错误一侧 → 不下单" % (float(stop), float(entry)))
+            return None
+    tpl = (reg or {}).get("tpl")
+    if not tpl:
+        tpl = "T1" if tps else ("T2b" if entry is None else "T2c")
+    return {"kind": "open", "coin": coin, "dir": dirc,
+            "entry": entry, "entry_is_cmp": (entry is None),
+            "stop": stop, "tps": [] if tpl != "T1" else tps,
+            "add": (reg or {}).get("add"), "tpl": tpl,
+            "_mult": (reg or {}).get("_mult", 1), "src": "UA仲裁"}
+
+
+def _ua_brief(u):
+    if not u:
+        return "无"
+    if u.get("kind") == "open":
+        return "开仓 %s %s 入%s 损%s 盈%s" % (
+            u.get("coin"), "多" if u.get("dir") == "LONG" else "空",
+            u.get("entry") if u.get("entry") is not None else "市价",
+            u.get("stop"), u.get("tps") or "2R")
+    if u.get("kind") == "be":
+        return "移保本 %s" % u.get("coin")
+    if u.get("kind") == "spot":
+        return "现货 %s" % u.get("coin")
+    if u.get("kind") == "tp_add":
+        return "加止盈 %s %s" % (u.get("coin"), u.get("tps"))
+    return str(u.get("kind"))
+
+
 def ua_plan_margin(ref, stop):
     """UA 模板仓位：按固定亏损额度（UA_RISK_USD，默认 30U）反推。
 
@@ -6479,6 +6592,10 @@ def load_runtime():
                 UA_RISK_USD[0] = float(cfg["ua_risk_usd"])
             if cfg.get("ua_max_margin") is not None:
                 UA_MAX_MARGIN[0] = float(cfg["ua_max_margin"])
+            if cfg.get("ua_arb") is not None:
+                UA_ARB[0] = bool(cfg["ua_arb"])
+            if cfg.get("ua_arb_grey") is not None:
+                UA_ARB_GREY[0] = bool(cfg["ua_arb_grey"])
             if cfg.get("auto_be_profit_pct") is not None:
                 AUTO_BE_PCT[0] = float(cfg["auto_be_profit_pct"])
             if cfg.get("fixed_margin"):
@@ -8657,6 +8774,22 @@ def main():
                             continue
                         if g == UA_GROUP:
                             _ua = _ua_parse(txt)
+                            # 🆕 2026-12-04：UA 仲裁（模型理解 + 规则裁决）；灰度期只对比、不下单
+                            if UA_ARB[0]:
+                                _arb = ua_arb_parse(txt)
+                                log("   [UA·仲裁] 正则=%s ｜ 仲裁=%s" % (_ua_brief(_ua), _ua_brief(_arb)))
+                                if UA_ARB_GREY[0]:
+                                    if _ua is not None or _arb is not None:
+                                        notify("【UA·灰度解析·**不下单**】\n原文：%s\n"
+                                               "现行正则：%s\n仲裁(模型+规则)：%s\n→ %s"
+                                               % ((txt or "")[:150].replace("\n", " "),
+                                                  _ua_brief(_ua), _ua_brief(_arb),
+                                                  "一致" if _ua_brief(_ua) == _ua_brief(_arb) else "**不一致**"))
+                                    else:
+                                        log("   [UA·灰度] 两边都没解析出信号 → 忽略")
+                                    continue
+                                if _arb is not None:
+                                    _ua = _arb
                             if _ua is None:
                                 log("   [UA] 非卡片消息 → 忽略（只认卡片+移保本）：%s" % (txt or "")[:60].replace("\n", " "))
                                 continue
