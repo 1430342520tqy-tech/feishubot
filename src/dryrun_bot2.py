@@ -3272,12 +3272,23 @@ def _gap_text(d, my_px, blog_px):
 def fmt_open_simple(coin, dirc, src, when, my_px, blog_px, sl, tps, margin, notional, timing,
                     mode="filled", note="", tp_fallback=False, mkt=None):
     d = 1 if dirc == "LONG" else -1
+    # 🆕 2026-12-08：这段以前**写死「实盘」**，影子模式下也会告诉用户“已开仓·实盘”，
+    #   属于会误导人的严重问题（用户看到实盘会以为真扣钱了）。现在按真实下单层分叉。
+    _live = bool(_BEXEC_OK and bexec and bexec.LIVE[0])
     L = []
     if mode == "pending":
-        L.append("【实盘·限价挂出】%s/USDT 永续 · %s（未成交，不当作已开仓）"
-                 % (coin, "做多 LONG" if d == 1 else "做空 SHORT"))
+        if _live:
+            L.append("【实盘·限价挂出】%s/USDT 永续 · %s（未成交，不当作已开仓）"
+                     % (coin, "做多 LONG" if d == 1 else "做空 SHORT"))
+        else:
+            L.append("【纸面·限价挂出】%s/USDT 永续 · %s（未成交，不算开仓）"
+                     % (coin, "做多 LONG" if d == 1 else "做空 SHORT"))
     else:
-        L.append("【已开仓·实盘】%s/USDT 永续 · %s" % (coin, "做多 LONG" if d == 1 else "做空 SHORT"))
+        if _live:
+            L.append("【已开仓·实盘】%s/USDT 永续 · %s" % (coin, "做多 LONG" if d == 1 else "做空 SHORT"))
+        else:
+            L.append("【已开单·纸面】%s/USDT 永续 · %s（**影子模式：没有向币安发任何委托**）"
+                     % (coin, "做多 LONG" if d == 1 else "做空 SHORT"))
     L.append("")
     L.append("来源：%s" % src)
     L.append("时间：%s" % when)
@@ -3285,8 +3296,10 @@ def fmt_open_simple(coin, dirc, src, when, my_px, blog_px, sl, tps, margin, noti
     L.append("开仓：")
     if mode == "pending":
         L.append("掛單價：%.8g（等回踩成交）" % my_px)
-    else:
+    elif _live:
         L.append("交易所成交：均价 %.8g" % my_px)
+    else:
+        L.append("纸面记账价：%.8g（按信号价记账，交易所没有这张单）" % my_px)
     L.append("博主的开仓价：%.8g" % blog_px)
     _g = _gap_text(d, mkt if isinstance(mkt, (int, float)) and mkt else my_px,
                    blog_px if isinstance(blog_px, (int, float)) else my_px)
@@ -6508,8 +6521,8 @@ HELP_TEXT = """【机器人指令】在「跟单」群里直接发（短消息�
 · 修改金额 300 / 修改杠杆 3
 · 修改持仓上限 6 —— 持仓上限（4/5/6/7/8…都行）
 · 修改监控群 开单记录,暴富龙,UA-nurseneil2
-· 暂停 / 继续 —— 暂停时不动作（仍记录）
-· 停止跟单 / 停跟 —— 停止跟单（同时把真实下单层切到影子，双保险）
+· 暂停 / 继续 —— 完全静默：不动作、也不推开单卡（仍抓取记录）
+· 停止跟单 / 停跟 —— **只关真实下单**，解析/纸面记账/推送全部照旧（推荐用这个）
 · 恢复跟单 —— 恢复处理（下单层仍是影子，要实盘再发「实盘模式 开 确认」）
 
 — 模式切换（已有持仓不受影响）—
@@ -7373,20 +7386,28 @@ def handle_command(txt):
         except Exception:
             pass
         notify("【指令】调仓已开启：首次卡片按止损空间把仓位调到 50U 风险（加/减仓）")
-    elif cmd.startswith(("暂停", "停止跟单", "停跟", "停止开单", "停止下单")):
-        PAUSED[0] = True
-        STATE_DIRTY[0] = True          # 落盘：重启后仍然是暂停态（否则"暂停"对维护没用）
+    elif cmd.startswith(("停止跟单", "停跟", "停止开单", "停止下单")):
+        # 🆕 2026-12-08（用户要求）：停止跟单 = **只关真实下单**，其它照旧
+        #   解析、纸面记账、推送【已开单·纸面】/【止盈成交·纸面】/【已结单·纸面】全部照常。
+        #   想要"完全静默"用「暂停」，那是另一条指令。
         _was_live = bool(_BEXEC_OK and bexec and bexec.LIVE[0])
         if _was_live:
-            # 🆕 2026-12-07：停止跟单要**双保险**——即使有人把暂停解开，也不该立刻发真单
             _set_live(False)
-        notify("【指令】已停止跟单 ✅\n"
-               "· 不开新仓、不平仓/减仓，只保留抓取与记录\n"
-               "· 已有持仓的**交易所硬止损继续有效**（那是挂在盘口上的条件单，不受影响）\n"
-               "· 真实下单层：%s%s\n"
-               "· 恢复：发「恢复跟单」"
-               "（恢复后下单层仍是影子，要真下单再发「实盘模式 开 确认」）"
-               % (_be_mode(), "（已从实盘切到影子）" if _was_live else ""))
+        if PAUSED[0]:
+            PAUSED[0] = False
+            STATE_DIRTY[0] = True
+        notify("【指令】已停止实盘跟单 ✅（**只关真钱，其它照旧**）\n"
+               "· 真实下单层：影子（不会向币安发任何委托）%s\n"
+               "· 信号照常解析、照常推【已开单·纸面】/【止盈成交·纸面】/【已结单·纸面】\n"
+               "· 纸面持仓照常记账、照常管（止损/止盈/移保本都在纸面上走）\n"
+               "· 如果你要的是**完全不动作、不推送**，发「暂停」\n"
+               "· 恢复真钱：发「实盘模式 开 确认」"
+               % ("（刚从实盘切过来）" if _was_live else ""))
+    elif cmd.startswith("暂停"):
+        PAUSED[0] = True
+        STATE_DIRTY[0] = True          # 落盘：重启后仍然是暂停态（否则"暂停"对维护没用）
+        notify("【指令】已暂停：仍会抓取和记录，但不会开单/平仓，也不推送开单卡。"
+               "回复「继续」恢复（暂停状态会落盘，重启后依然生效）")
     elif cmd.startswith(("继续", "恢复跟单", "开始跟单", "恢复交易")):
         PAUSED[0] = False
         STATE_DIRTY[0] = True
